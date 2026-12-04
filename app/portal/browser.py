@@ -22,9 +22,17 @@ _CHROME_UA = (
 
 async def launch_portal_page(playwright: Any) -> tuple[Any, Any]:
     """Return (browser, page). Caller must close the browser."""
+    # This image runs Chrome as root, and Docker's /dev/shm is 64MB.
+    # Without these, the renderer exits as the first page opens
+    # (BrowserContext.new_page: TargetClosedError).
     launch_kwargs: dict[str, Any] = {
         "headless": settings.PLAYWRIGHT_HEADLESS,
-        "args": ["--disable-blink-features=AutomationControlled"],
+        "args": [
+            "--disable-blink-features=AutomationControlled",
+            "--disable-dev-shm-usage",
+            "--no-sandbox",
+            "--disable-gpu",
+        ],
         "ignore_default_args": ["--enable-automation"],
     }
     try:
