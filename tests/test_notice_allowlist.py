@@ -77,7 +77,10 @@ def test_monthly_clients_unlimited_without_allowlist(cron, monkeypatch) -> None:
     client_model = cron._models()[0]
     db = _FakeDb()
     asyncio.run(cron._all_eligible_clients(db, client_model))
-    assert "clients.id IN" not in _sql(db.statements[0])
+    sql = _sql(db.statements[0])
+    assert "clients.id IN" not in sql
+    assert "it_portal_does_not_share_password" in sql
+    assert "it_portal_otp_required" in sql
     assert cron._scope_summary() == {"scope": "all"}
 
 
@@ -99,6 +102,19 @@ def test_no_password_count_matches_monthly_skip(cron, monkeypatch) -> None:
     assert "count(*)" in sql
     assert "clients.it_portal_pass IS NULL" in sql
     assert "btrim(clients.it_portal_pass) =" in sql
+    assert "it_portal_does_not_share_password" in sql
+    assert "clients.id IN" in sql
+
+
+def test_portal_access_count_matches_monthly_skip(cron, monkeypatch) -> None:
+    monkeypatch.setattr(settings, "NOTICE_CRON_CLIENT_IDS", (A,))
+    client_model = cron._models()[0]
+    db = _FakeDb([2])
+    assert asyncio.run(cron._count_portal_access(db, client_model)) == 2
+    sql = _sql(db.statements[0])
+    assert "count(*)" in sql
+    assert "it_portal_does_not_share_password" in sql
+    assert "it_portal_otp_required" in sql
     assert "clients.id IN" in sql
 
 
