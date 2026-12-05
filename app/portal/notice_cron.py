@@ -144,7 +144,11 @@ def _has_pan(client_model):
 
 
 def _portal_mark_clear(column):
-    """Unset or false — the advisor did not tick that box."""
+    """Unset or false — the advisor did not tick that box.
+
+    Same rule as tax-engine-backend ``client_tax_profile_list._portal_mark_clear``
+    / bulk Run for all. Keep them aligned; they are not shared through nucleus.
+    """
     return or_(column.is_(None), column.is_(False))
 
 
