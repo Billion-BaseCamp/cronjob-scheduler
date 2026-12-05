@@ -21,7 +21,7 @@ from typing import Any, Optional
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 
@@ -143,12 +143,44 @@ def _has_pan(client_model):
     )
 
 
+def _portal_mark_clear(column):
+    """Unset or false — the advisor did not tick that box.
+
+    Same rule as tax-engine-backend ``client_tax_profile_list._portal_mark_clear``
+    / bulk Run for all. Keep them aligned; they are not shared through nucleus.
+    """
+    return or_(column.is_(None), column.is_(False))
+
+
+def _both_portal_marks_clear(client_model):
+    """Neither access box ticked. Matches tax-engine ``Set`` / bulk Run for all."""
+    return and_(
+        _portal_mark_clear(client_model.it_portal_does_not_share_password),
+        _portal_mark_clear(client_model.it_portal_otp_required),
+    )
+
+
+def _any_portal_mark(client_model):
+    return or_(
+        client_model.it_portal_does_not_share_password.is_(True),
+        client_model.it_portal_otp_required.is_(True),
+    )
+
+
+def _has_saved_password(client_model):
+    return and_(
+        client_model.it_portal_pass.isnot(None),
+        func.btrim(client_model.it_portal_pass) != "",
+    )
+
+
 async def _all_eligible_clients(db, client_model) -> list[UUID]:
+    """Active clients with a PAN, a saved password, and neither portal mark."""
     stmt = select(client_model.id).where(
         _active_client(client_model),
         *_has_pan(client_model),
-        client_model.it_portal_pass.isnot(None),
-        func.btrim(client_model.it_portal_pass) != "",
+        _has_saved_password(client_model),
+        _both_portal_marks_clear(client_model),
     )
     stmt = _limit_to_allowlist(stmt, client_model)
     return list((await db.execute(stmt)).scalars().all())
@@ -157,16 +189,29 @@ async def _all_eligible_clients(db, client_model) -> list[UUID]:
 async def _count_no_password(db, client_model) -> int:
     """Clients a monthly run leaves out for lack of a portal password.
 
-    Counted rather than queued: a job would only end as MISSING_PASSWORD and
-    email the advisor every month for clients who never gave a password.
+    Marked clients are counted in ``_count_portal_access`` instead. Counted
+    rather than queued: a job would only end as MISSING_PASSWORD and email the
+    advisor every month for clients who never gave a password.
     """
     stmt = select(func.count()).select_from(client_model).where(
         _active_client(client_model),
         *_has_pan(client_model),
+        _both_portal_marks_clear(client_model),
         or_(
             client_model.it_portal_pass.is_(None),
             func.btrim(client_model.it_portal_pass) == "",
         ),
+    )
+    stmt = _limit_to_allowlist(stmt, client_model)
+    return int((await db.execute(stmt)).scalar_one())
+
+
+async def _count_portal_access(db, client_model) -> int:
+    """Clients a monthly run leaves out because an advisor ticked a portal mark."""
+    stmt = select(func.count()).select_from(client_model).where(
+        _active_client(client_model),
+        *_has_pan(client_model),
+        _any_portal_mark(client_model),
     )
     stmt = _limit_to_allowlist(stmt, client_model)
     return int((await db.execute(stmt)).scalar_one())
@@ -288,6 +333,9 @@ async def start_scheduled_run(
         else:
             client_ids = await _all_eligible_clients(db, client_model)
             base["skipped_no_password"] = await _count_no_password(db, client_model)
+            base["skipped_portal_access"] = await _count_portal_access(
+                db, client_model
+            )
 
         batch_id = uuid4()
         db.add(
