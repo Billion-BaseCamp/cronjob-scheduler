@@ -220,22 +220,179 @@ async def _find_tax_year_option(page: Page, year: str):
     return None
 
 
+async def _radios_enabled(page: Page) -> bool:
+    """On form26AsAtsScreen, access radios enable only after Tax Year is chosen."""
+    for loc in (
+        page.get_by_role("radio", name=_DOWNLOAD_TEXT),
+        page.get_by_label(_DOWNLOAD_TEXT),
+        page.locator("mat-radio-button, .mat-mdc-radio-button, input[type='radio']").filter(
+            has_text=_DOWNLOAD_TEXT
+        ),
+        page.locator("label").filter(has_text=_DOWNLOAD_TEXT),
+    ):
+        try:
+            if await loc.count() == 0:
+                continue
+            target = loc.first
+            disabled = await target.get_attribute("disabled")
+            aria_disabled = await target.get_attribute("aria-disabled")
+            cls = (await target.get_attribute("class")) or ""
+            if disabled is not None or aria_disabled == "true" or "disabled" in cls.lower():
+                continue
+            # Also treat enabled input descendants.
+            try:
+                if await target.is_enabled(timeout=500):
+                    return True
+            except Exception:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+async def _html_tax_year_selected(page: Page, year: str) -> bool:
+    """True when the Tax Year control shows ``year`` (not sidebar help text)."""
+    try:
+        for loc in (
+            page.locator("select"),
+            page.locator("mat-select, .mat-mdc-select, .mat-select, ng-select"),
+            page.get_by_label(_TAX_YEAR_LABEL),
+            page.locator(
+                "xpath=//label[contains(., 'Tax Year')]/following::*[self::select or self::mat-select or contains(@class,'select')][1]"
+            ),
+        ):
+            if await loc.count() == 0:
+                continue
+            try:
+                text = (await loc.first.inner_text(timeout=800) or "").strip()
+            except Exception:
+                text = ""
+            # Exact-ish: control value is the year, not a long help paragraph.
+            if text == year or re.fullmatch(rf"\s*{re.escape(year)}\s*", text or ""):
+                return True
+            if year in text and len(text) <= 20:
+                return True
+            try:
+                value = await loc.first.input_value(timeout=500)
+                if value and year in value and len(value) <= 20:
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    # Radios unlocking is the most reliable post-select signal on this screen.
+    return await _radios_enabled(page)
+
+
+async def _click_tax_year_option(page: Page, year: str) -> bool:
+    option_re = re.compile(rf"^\s*{re.escape(year)}\s*$", re.I)
+    candidates = [
+        page.get_by_role("option", name=option_re),
+        page.locator(
+            "mat-option, .mat-mdc-option, .dropdown-item, .ng-option, li[role='option'], "
+            "ul[role='listbox'] li, .select-options li, option"
+        ).filter(has_text=option_re),
+        page.locator("div, span, button, a, li").filter(has_text=option_re),
+    ]
+    for loc in candidates:
+        try:
+            count = await loc.count()
+        except Exception:
+            continue
+        for i in range(count):
+            item = loc.nth(i)
+            try:
+                box = await item.bounding_box()
+            except Exception:
+                continue
+            if not box or box["width"] > 500 or box["height"] > 60:
+                continue
+            try:
+                await item.click(timeout=3_000)
+                return True
+            except Exception:
+                try:
+                    await item.click(timeout=2_000, force=True)
+                    return True
+                except Exception:
+                    continue
+    return False
+
+
+async def _is_flutter_ats_form(page: Page) -> bool:
+    """form26AsAtsScreen is still Flutter CanvasKit (semantics: combo box, collapsed)."""
+    try:
+        if await page.locator("flt-glass-pane, flt-semantics, [flt-semantics-node]").count():
+            return True
+    except Exception:
+        pass
+    try:
+        body = await page.locator("body").inner_text(timeout=1_500)
+    except Exception:
+        body = ""
+    return bool(
+        re.search(r"combo\s*box,\s*collapsed|combo\s*box,\s*expanded", body or "", re.I)
+    )
+
+
+async def _select_tax_year_html(page: Page, year: str) -> str | None:
+    """Try native / Material Tax Year. None = not applicable (use Flutter path)."""
+    if await _is_flutter_ats_form(page):
+        logger.info("ATS form looks Flutter — skipping HTML Tax Year path")
+        return None
+
+    native = page.locator("select")
+    mat = page.locator("mat-select, .mat-mdc-select, ng-select, .form-select")
+    if await native.count() == 0 and await mat.count() == 0:
+        return None
+
+    if await _html_tax_year_selected(page, year):
+        logger.info("Tax Year %s already selected on HTML ATS form", year)
+        return "selected"
+
+    for i in range(await native.count()):
+        sel = native.nth(i)
+        try:
+            await sel.select_option(label=year)
+            await page.wait_for_timeout(400)
+            if await _html_tax_year_selected(page, year):
+                return "selected"
+        except Exception:
+            try:
+                await sel.select_option(value=year)
+                await page.wait_for_timeout(400)
+                if await _html_tax_year_selected(page, year):
+                    return "selected"
+            except Exception:
+                continue
+
+    for toggle in (
+        page.get_by_label(re.compile(r"Tax\s+Year", re.I)),
+        mat,
+    ):
+        try:
+            if await toggle.count() == 0:
+                continue
+            await toggle.first.click(timeout=3_000)
+            await page.wait_for_timeout(400)
+            if await _click_tax_year_option(page, year):
+                for _ in range(15):
+                    await page.wait_for_timeout(200)
+                    if await _html_tax_year_selected(page, year):
+                        return "selected"
+                return "selected"
+        except Exception:
+            continue
+    return None
+
+
 async def _select_tax_year(page: Page, tax_year: str) -> str:
     """``selected``, ``missing``, or ``drift``."""
     year = portal_tax_year(tax_year)
 
-    # Native <select>
-    native = page.locator("select").filter(has_text=re.compile(r"20\d{2}", re.I))
-    if await native.count():
-        try:
-            await native.first.select_option(label=year)
-            return "selected"
-        except Exception:
-            try:
-                await native.first.select_option(value=year)
-                return "selected"
-            except Exception:
-                logger.warning("Native Tax Year select failed for %s", year)
+    html = await _select_tax_year_html(page, year)
+    if html is not None:
+        return html
 
     if await _tax_year_already_selected(page, year):
         return "selected"
@@ -279,17 +436,30 @@ async def _select_tax_year(page: Page, tax_year: str) -> str:
 
 
 async def _choose_download_text(page: Page) -> bool:
-    radio = page.get_by_label(_DOWNLOAD_TEXT)
-    if await radio.count():
+    # HTML / Material radios on form26AsAtsScreen.
+    for loc in (
+        page.get_by_label(_DOWNLOAD_TEXT),
+        page.get_by_role("radio", name=_DOWNLOAD_TEXT),
+        page.locator("label").filter(has_text=_DOWNLOAD_TEXT),
+        page.locator("input[type='radio']").filter(
+            has=page.locator("xpath=ancestor::label[contains(., 'Download Text')]")
+        ),
+        page.locator("mat-radio-button, .mat-mdc-radio-button").filter(
+            has_text=_DOWNLOAD_TEXT
+        ),
+    ):
         try:
-            await radio.first.check(timeout=5_000)
-            return True
-        except Exception:
+            if await loc.count() == 0:
+                continue
+            target = loc.first
             try:
-                await radio.first.click(timeout=5_000)
+                await target.check(timeout=3_000)
                 return True
             except Exception:
-                logger.exception("Could not select Download Text via label")
+                await target.click(timeout=3_000)
+                return True
+        except Exception:
+            logger.debug("HTML Download Text candidate failed", exc_info=True)
 
     flutter_radio = await _download_text_radio(page)
     if flutter_radio is not None and await _flutter_click(flutter_radio):
@@ -320,6 +490,8 @@ async def _choose_download_text(page: Page) -> bool:
 
 async def _click_proceed(page: Page) -> bool:
     candidates = [
+        page.get_by_role("button", name=re.compile(r"^\s*Proceed\s*>?\s*$", re.I)),
+        page.locator("button").filter(has_text=re.compile(r"^\s*Proceed\s*>?\s*$", re.I)),
         page.locator("[flt-tappable]").filter(has_text=re.compile(r"^Proceed$")),
         page.get_by_role("button", name=_PROCEED),
         page.locator("flt-semantics[tabindex='0']").filter(has_text=_PROCEED),
@@ -331,8 +503,12 @@ async def _click_proceed(page: Page) -> bool:
             continue
         # Prefer the footer Proceed (first match can be the sticky header label).
         target = btn.nth(count - 1) if count > 1 else btn.first
-        if await _flutter_click(target):
+        try:
+            await target.click(timeout=5_000)
             return True
+        except Exception:
+            if await _flutter_click(target):
+                return True
     logger.error("Could not click Proceed")
     return False
 

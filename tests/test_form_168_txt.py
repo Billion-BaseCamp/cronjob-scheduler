@@ -69,15 +69,20 @@ def test_txt_validation_and_extractors() -> None:
     assert extract_fy_from_txt(body) == "2026-27"
 
 
-def test_form_168_menu_label_requires_act_2025() -> None:
-    from app.portal.actions.open_traces_form168 import _is_form_168_act_2025_label
+def test_form_168_menu_label_requires_ats_from_ty() -> None:
+    from app.portal.actions.open_traces_form168 import (
+        _is_ats_from_ty_menu_label,
+        _is_form_168_act_2025_label,
+    )
 
-    assert _is_form_168_act_2025_label("View Form 168, Income Tax Act 2025")
+    assert _is_ats_from_ty_menu_label("View ATS (TDS/TCS) from TY 2026-27")
+    assert _is_ats_from_ty_menu_label("View Form 168, Income Tax Act 2025")
     assert _is_form_168_act_2025_label("Form 168, Income Tax Act 2025")
-    assert not _is_form_168_act_2025_label("View Form 26AS, Income Tax Act 1961")
-    assert not _is_form_168_act_2025_label("View Form 26AS")
-    assert not _is_form_168_act_2025_label("Annual Tax Statement")
-    assert not _is_form_168_act_2025_label("Form 168")
+    assert not _is_ats_from_ty_menu_label("View ATS (TDS/TCS) up to AY 2026-27")
+    assert not _is_ats_from_ty_menu_label("View Form 26AS, Income Tax Act 1961")
+    assert not _is_ats_from_ty_menu_label("View Form 26AS")
+    assert not _is_ats_from_ty_menu_label("Annual Tax Statement")
+    assert not _is_ats_from_ty_menu_label("Form 168")
 
 
 def test_download_26as_txt_registered() -> None:
