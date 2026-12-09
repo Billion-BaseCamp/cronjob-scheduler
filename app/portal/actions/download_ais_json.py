@@ -35,7 +35,9 @@ logger = logging.getLogger(__name__)
 
 _PAGE_TIMEOUT_MS = 20_000
 _DIALOG_TIMEOUT_MS = 20_000
-_DOWNLOAD_TIMEOUT_S = 30.0
+# Direct AIS downloads can stall under portal load; keep waiting long enough
+# that a silent captcha refresh is still detected before we give up.
+_DOWNLOAD_TIMEOUT_S = 45.0
 _ACTIVITY_HISTORY_TIMEOUT_S = 180.0
 _ACTIVITY_POLL_INTERVAL_S = 5.0
 _IST = timezone(timedelta(hours=5, minutes=30))
@@ -43,7 +45,7 @@ _MONTH_ABBRS = (
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 )
-_CAPTCHA_ERROR_GRACE_S = 3.0
+_CAPTCHA_ERROR_GRACE_S = 0.6
 _RETRY_SETTLE_MS = 1_000
 
 _INSTRUCTIONS_DOWNLOAD_BTN_RE = re.compile(r"Download\s+AIS\s*/\s*TIS", re.I)
@@ -57,13 +59,23 @@ _CAPTCHA_MODAL_TEXT_RE = re.compile(
 )
 _NO_DATA_RE = re.compile(r"No\s+data\s+available\s+for\s+the\s+selected", re.I)
 _INVALID_CAPTCHA_RE = re.compile(
-    r"invalid\s+captcha|incorrect\s+captcha|captcha\s+does\s+not\s+match|enter\s+valid\s+captcha",
+    r"invalid\s+captcha|incorrect\s+captcha|captcha\s+does\s+not\s+match|"
+    r"enter\s+valid\s+captcha|captcha\s+is\s+invalid|wrong\s+captcha|"
+    r"captcha\s+mismatch|please\s+enter\s+captcha|captcha\s+required|"
+    r"verification\s+failed|security\s+code\s+(?:is\s+)?(?:invalid|incorrect)",
     re.I,
 )
 _LARGE_FILE_QUEUED_RE = re.compile(
     r"Go\s+To\s+Activity\s+History|available\s+shortly\s+under\s+Activity\s+History|"
-    r"download\s+request\s+has\s+been\s+submitted",
+    r"download\s+request\s+has\s+been\s+submitted|request\s+has\s+been\s+queued|"
+    r"under\s+Activity\s+History",
     re.I,
+)
+_SPINNER_SELECTOR = (
+    ".cdk-overlay-container .mat-progress-spinner, "
+    "mat-dialog-container mat-spinner, "
+    "mat-dialog-container .mat-progress-spinner, "
+    ".loading-shade, .spinner-border"
 )
 _REFERENCE_ID_RE = re.compile(r"Reference\s+ID\s*:\s*([A-Za-z0-9]+)", re.I)
 _GO_TO_ACTIVITY_HISTORY_RE = re.compile(r"Go\s+To\s+Activity\s+History", re.I)
@@ -398,43 +410,205 @@ def extract_reference_id(text: str | None) -> str | None:
     return match.group(1).strip() if match else None
 
 
+async def _overlay_feedback_text(page: Page) -> str:
+    """Collect snackbar / toast / mat-error text outside the captcha dialog."""
+    chunks: list[str] = []
+    selectors = (
+        "simple-snack-bar, mat-snack-bar-container, .mat-mdc-snack-bar-label, "
+        ".cdk-overlay-container .mat-mdc-simple-snack-bar, "
+        ".cdk-overlay-container .mdc-snackbar__label, "
+        "mat-dialog-container:visible mat-error, "
+        "mat-dialog-container:visible .mat-error, "
+        "mat-dialog-container:visible .error-message, "
+        "mat-dialog-container:visible .text-danger"
+    )
+    try:
+        nodes = page.locator(selectors)
+        count = min(await nodes.count(), 8)
+        for idx in range(count):
+            try:
+                if not await nodes.nth(idx).is_visible():
+                    continue
+                text = (await nodes.nth(idx).inner_text()).strip()
+            except Exception:
+                continue
+            if text:
+                chunks.append(text)
+    except Exception:
+        return ""
+    return "\n".join(chunks)
+
+
+async def _visible_dialog_text(page: Page) -> str:
+    try:
+        visible_dialogs = page.locator("mat-dialog-container:visible")
+        if await visible_dialogs.count() == 0:
+            return ""
+        return await visible_dialogs.last.inner_text()
+    except PlaywrightTimeout:
+        return ""
+    except Exception:
+        return ""
+
+
+async def _portal_feedback_text(page: Page) -> str:
+    dialog = await _visible_dialog_text(page)
+    overlay = await _overlay_feedback_text(page)
+    if dialog and overlay:
+        return f"{dialog}\n{overlay}"
+    return dialog or overlay
+
+
+def _classify_proceed_feedback(text: str) -> str | None:
+    """Return no_data | large_file | invalid_captcha when feedback matches."""
+    if not text:
+        return None
+    if _NO_DATA_RE.search(text):
+        return "no_data"
+    if _LARGE_FILE_QUEUED_RE.search(text):
+        return "large_file"
+    if _INVALID_CAPTCHA_RE.search(text):
+        return "invalid_captcha"
+    return None
+
+
+async def _captcha_image_src(dialog: Locator) -> str | None:
+    img = await _find_captcha_image(dialog, timeout_ms=800)
+    if img is None:
+        return None
+    try:
+        return await img.get_attribute("src")
+    except Exception:
+        return None
+
+
+async def _spinner_visible(page: Page) -> bool:
+    try:
+        spinner = page.locator(_SPINNER_SELECTOR)
+        count = min(await spinner.count(), 4)
+        for idx in range(count):
+            if await spinner.nth(idx).is_visible():
+                return True
+    except Exception:
+        return False
+    return False
+
+
+async def _fill_captcha_answer(text_input: Locator, solution: str) -> None:
+    """Fill the AIS captcha so Angular Material validators see the change."""
+    await text_input.first.click(timeout=5_000)
+    await text_input.first.fill("")
+    try:
+        await text_input.first.press_sequentially(solution, delay=35)
+    except Exception:
+        await text_input.first.fill(solution)
+    try:
+        await text_input.first.evaluate(
+            """(el, value) => {
+                el.value = value;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                el.dispatchEvent(new Event('blur', { bubbles: true }));
+            }""",
+            solution,
+        )
+    except Exception:
+        pass
+
+
+async def _wait_proceed_enabled(proceed_btn: Locator, page: Page) -> bool:
+    try:
+        await proceed_btn.first.wait_for(state="visible", timeout=5_000)
+    except PlaywrightTimeout:
+        return False
+    for _ in range(20):
+        try:
+            if not await proceed_btn.first.is_disabled():
+                return True
+        except Exception:
+            return True
+        await page.wait_for_timeout(100)
+    try:
+        return not await proceed_btn.first.is_disabled()
+    except Exception:
+        return True
+
+
 async def _wait_download_or_reject(
     page: Page,
     future: asyncio.Future,
     captcha_dialog: Locator,
+    *,
+    previous_src: str | None = None,
 ) -> tuple[Any | None, str]:
-    """Wait for a direct file download, large-file Activity History notice, no-data, or invalid captcha."""
+    """Wait for a direct file download, Activity History notice, no-data, or captcha reject.
+
+    The AIS portal often rejects a wrong captcha by refreshing the image (and
+    sometimes only a snackbar) without durable "invalid captcha" dialog text.
+    Treat a captcha ``src`` change as rejection so we retry instead of waiting
+    the full download timeout and surfacing a generic Proceed failure.
+    """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _DOWNLOAD_TIMEOUT_S
     error_seen_at: float | None = None
+    last_text = ""
+    src_changed_at: float | None = None
 
     while loop.time() < deadline:
         if future.done():
             return future.result(), ""
-        try:
-            visible_dialogs = page.locator("mat-dialog-container:visible")
-            dlg_text = (
-                await visible_dialogs.last.inner_text()
-                if await visible_dialogs.count() > 0
-                else ""
-            )
-        except PlaywrightTimeout:
-            dlg_text = ""
 
-        if _NO_DATA_RE.search(dlg_text) or _LARGE_FILE_QUEUED_RE.search(dlg_text):
-            return None, dlg_text
-        if _INVALID_CAPTCHA_RE.search(dlg_text):
+        feedback = await _portal_feedback_text(page)
+        if feedback:
+            last_text = feedback
+        kind = _classify_proceed_feedback(feedback)
+        if kind in {"no_data", "large_file"}:
+            return None, feedback
+        if kind == "invalid_captcha":
             if error_seen_at is None:
                 error_seen_at = loop.time()
-            elif loop.time() - error_seen_at >= 0.4:
-                return None, dlg_text
-        elif error_seen_at is None and await captcha_dialog.is_visible():
+            elif loop.time() - error_seen_at >= _CAPTCHA_ERROR_GRACE_S:
+                return None, feedback
+        else:
+            error_seen_at = None
+
+        if previous_src:
+            current_src = await _captcha_image_src(captcha_dialog)
+            if current_src and current_src != previous_src:
+                if src_changed_at is None:
+                    src_changed_at = loop.time()
+                # Give a download a brief chance in case the image also rotated.
+                elif loop.time() - src_changed_at >= 1.0 and not await _spinner_visible(
+                    page
+                ):
+                    marker = feedback or "invalid captcha (image refreshed after Proceed)"
+                    return None, marker
+            else:
+                src_changed_at = None
+
+        # If the portal cleared the input after Proceed, captcha was rejected.
+        try:
+            if await captcha_dialog.is_visible():
+                value = await captcha_dialog.locator(
+                    "input[type='text'], input:not([type='hidden'])"
+                ).first.input_value()
+                if value == "" and previous_src:
+                    current_src = await _captcha_image_src(captcha_dialog)
+                    if current_src and current_src != previous_src:
+                        return None, feedback or "invalid captcha (input cleared)"
+        except Exception:
             pass
+
+        if await _spinner_visible(page):
+            # Keep waiting while the portal processes a large/slow download.
+            await page.wait_for_timeout(250)
+            continue
+
         await page.wait_for_timeout(200)
 
     if future.done():
         return future.result(), ""
-    return None, ""
+    return None, last_text
 
 
 _ACTIVITY_DOWNLOAD_SELECTOR = (
@@ -734,8 +908,7 @@ async def download_ais_json(
                 captcha_attempts=attempts_used,
             )
 
-        await text_input.first.fill("")
-        await text_input.first.fill(solution)
+        await _fill_captcha_answer(text_input, solution)
         await _human_pause(page)
 
         proceed_btn = captcha_dialog.locator("button").filter(has_text=_PROCEED_BTN_RE)
@@ -747,6 +920,17 @@ async def download_ais_json(
                 error_message="Proceed button was not found in the AIS JSON dialog.",
                 captcha_attempts=attempts_used,
             )
+        if not await _wait_proceed_enabled(proceed_btn, page):
+            last_error = "Proceed stayed disabled after filling the captcha."
+            logger.warning(
+                "AIS captcha attempt %s/%s: Proceed still disabled for F.Y. %s",
+                attempt,
+                attempts_limit,
+                financial_year,
+            )
+            if attempt < attempts_limit:
+                await _refresh_captcha(captcha_dialog, previous_src)
+            continue
 
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
@@ -766,7 +950,10 @@ async def download_ais_json(
             )
             await proceed_btn.first.click()
             download, dlg_text = await _wait_download_or_reject(
-                page, future, captcha_dialog
+                page,
+                future,
+                captcha_dialog,
+                previous_src=previous_src,
             )
         finally:
             page.remove_listener("download", _on_download)
@@ -790,23 +977,16 @@ async def download_ais_json(
             )
 
         if not dlg_text:
-            try:
-                visible_dialogs = page.locator("mat-dialog-container:visible")
-                dlg_text = (
-                    await visible_dialogs.last.inner_text()
-                    if await visible_dialogs.count() > 0
-                    else ""
-                )
-            except PlaywrightTimeout:
-                dlg_text = ""
-        if _NO_DATA_RE.search(dlg_text):
+            dlg_text = await _portal_feedback_text(page)
+        kind = _classify_proceed_feedback(dlg_text)
+        if kind == "no_data" or _NO_DATA_RE.search(dlg_text or ""):
             await _dismiss_open_dialogs(page)
             return AisJsonDownloadResult(
                 status="no_data",
                 financial_year=financial_year,
                 captcha_attempts=attempts_used,
             )
-        if _LARGE_FILE_QUEUED_RE.search(dlg_text):
+        if kind == "large_file" or _LARGE_FILE_QUEUED_RE.search(dlg_text or ""):
             ref_id = extract_reference_id(dlg_text)
             raw = await _download_from_activity_history(
                 page, financial_year=financial_year, reference_id=ref_id
@@ -829,10 +1009,17 @@ async def download_ais_json(
                 ),
                 captcha_attempts=attempts_used,
             )
-        if _INVALID_CAPTCHA_RE.search(dlg_text):
+        if kind == "invalid_captcha" or "image refreshed" in (dlg_text or "").lower() or "input cleared" in (dlg_text or "").lower():
             last_error = "Portal rejected the captcha answer."
         else:
-            last_error = "Portal did not start the AIS JSON download after Proceed."
+            snippet = re.sub(r"\s+", " ", (dlg_text or "").strip())[:180]
+            if snippet:
+                last_error = (
+                    "Portal did not start the AIS JSON download after Proceed "
+                    f"(UI: {snippet})."
+                )
+            else:
+                last_error = "Portal did not start the AIS JSON download after Proceed."
 
         logger.warning(
             "AIS captcha attempt %s/%s did not yield a download: %s",

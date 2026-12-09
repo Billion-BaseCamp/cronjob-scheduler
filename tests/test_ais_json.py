@@ -802,6 +802,35 @@ def test_worker_cooldown_applies_only_to_ais_jobs(monkeypatch) -> None:
     assert timeouts == [3.0, 2.0]
 
 
+def test_classify_proceed_feedback_detects_portal_outcomes() -> None:
+    from app.portal.actions.download_ais_json import _classify_proceed_feedback
+
+    assert _classify_proceed_feedback("") is None
+    assert (
+        _classify_proceed_feedback("No data available for the selected financial year.")
+        == "no_data"
+    )
+    assert (
+        _classify_proceed_feedback(
+            "Your download request has been submitted. Go To Activity History."
+        )
+        == "large_file"
+    )
+    assert (
+        _classify_proceed_feedback("Invalid Captcha. Please try again.")
+        == "invalid_captcha"
+    )
+    assert (
+        _classify_proceed_feedback("Please enter valid captcha")
+        == "invalid_captcha"
+    )
+    assert (
+        _classify_proceed_feedback("Captcha is invalid")
+        == "invalid_captcha"
+    )
+    assert _classify_proceed_feedback("Please download JSON file") is None
+
+
 def test_find_activity_download_icon_strict_ref_and_today_ist_fallback() -> None:
     pytest.importorskip("playwright")
     from datetime import datetime, timedelta, timezone
