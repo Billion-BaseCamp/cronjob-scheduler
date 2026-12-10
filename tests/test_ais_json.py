@@ -828,7 +828,125 @@ def test_classify_proceed_feedback_detects_portal_outcomes() -> None:
         _classify_proceed_feedback("Captcha is invalid")
         == "invalid_captcha"
     )
+    # Static dialog / instructional copy must not burn captcha retries.
     assert _classify_proceed_feedback("Please download JSON file") is None
+    assert _classify_proceed_feedback("Please enter captcha") is None
+    assert _classify_proceed_feedback("Captcha required") is None
+    assert _classify_proceed_feedback("Verification failed. Try again later.") is None
+
+
+def test_wait_download_or_reject_loop_outcomes(monkeypatch) -> None:
+    """Cover durable invalid-captcha, input-cleared reject, and src-only no-reject."""
+    from app.portal.actions import download_ais_json as mod
+
+    class _FakeClock:
+        def __init__(self) -> None:
+            self.now = 1000.0
+
+        def time(self) -> float:
+            return self.now
+
+        def advance(self, seconds: float) -> None:
+            self.now += seconds
+
+    class _FakeInput:
+        def __init__(self, value: str) -> None:
+            self._value = value
+            self.first = self
+
+        async def input_value(self) -> str:
+            return self._value
+
+    class _FakeDialog:
+        def __init__(self, *, visible: bool = True, value: str = "ABC") -> None:
+            self._visible = visible
+            self._value = value
+
+        async def is_visible(self) -> bool:
+            return self._visible
+
+        def locator(self, _sel: str):
+            return _FakeInput(self._value)
+
+    class _FakePage:
+        async def wait_for_timeout(self, ms: int) -> None:
+            clock.advance(ms / 1000.0)
+
+    clock = _FakeClock()
+    # Patch only the module's asyncio handle so the test's real event loop stays intact.
+    monkeypatch.setattr(
+        mod,
+        "asyncio",
+        SimpleNamespace(get_running_loop=lambda: SimpleNamespace(time=clock.time)),
+    )
+    monkeypatch.setattr(mod, "_DOWNLOAD_TIMEOUT_S", 5.0)
+    monkeypatch.setattr(mod, "_CAPTCHA_ERROR_GRACE_S", 0.4)
+
+    async def _run() -> None:
+        real_loop = asyncio.get_running_loop()
+
+        # 1) Durable invalid-captcha text after grace -> reject.
+        feedback_calls = {"n": 0}
+
+        async def feedback_invalid(_page):
+            feedback_calls["n"] += 1
+            return "Invalid Captcha. Please try again."
+
+        monkeypatch.setattr(mod, "_portal_feedback_text", feedback_invalid)
+        monkeypatch.setattr(mod, "_spinner_visible", AsyncMock(return_value=False))
+        monkeypatch.setattr(mod, "_captcha_image_src", AsyncMock(return_value="src-a"))
+        fut: asyncio.Future = real_loop.create_future()
+        download, text = await mod._wait_download_or_reject(
+            _FakePage(), fut, _FakeDialog(value="ABC"), previous_src="src-a"
+        )
+        assert download is None
+        assert "Invalid Captcha" in text
+        assert feedback_calls["n"] >= 2
+
+        # 2) Captcha src rotates but input still filled / no spinner -> keep waiting,
+        # then succeed when the download future completes (must NOT early-reject).
+        clock.now = 2000.0
+        src_state = {"src": "src-a"}
+
+        async def feedback_empty(_page):
+            return ""
+
+        async def captcha_src(_dialog, timeout_ms=800):  # noqa: ARG001
+            return src_state["src"]
+
+        async def wait_and_rotate(ms: int) -> None:
+            clock.advance(ms / 1000.0)
+            if clock.now - 2000.0 >= 0.3:
+                src_state["src"] = "src-b"
+            if clock.now - 2000.0 >= 1.2 and not fut2.done():
+                fut2.set_result("download-ok")
+
+        monkeypatch.setattr(mod, "_portal_feedback_text", feedback_empty)
+        monkeypatch.setattr(mod, "_captcha_image_src", captcha_src)
+        page2 = _FakePage()
+        page2.wait_for_timeout = wait_and_rotate  # type: ignore[method-assign]
+        fut2: asyncio.Future = real_loop.create_future()
+        download2, text2 = await mod._wait_download_or_reject(
+            page2, fut2, _FakeDialog(value="XYZ"), previous_src="src-a"
+        )
+        assert download2 == "download-ok"
+        assert text2 == ""
+
+        # 3) Input cleared + src refreshed -> reject even without invalid text.
+        clock.now = 3000.0
+
+        async def captcha_src_b(_dialog, timeout_ms=800):  # noqa: ARG001
+            return "src-b"
+
+        monkeypatch.setattr(mod, "_captcha_image_src", captcha_src_b)
+        fut3: asyncio.Future = real_loop.create_future()
+        download3, text3 = await mod._wait_download_or_reject(
+            _FakePage(), fut3, _FakeDialog(value=""), previous_src="src-a"
+        )
+        assert download3 is None
+        assert "input cleared" in text3
+
+    asyncio.run(_run())
 
 
 def test_find_activity_download_icon_strict_ref_and_today_ist_fallback() -> None:

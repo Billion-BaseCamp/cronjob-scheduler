@@ -85,6 +85,48 @@ def test_form_168_menu_label_requires_ats_from_ty() -> None:
     assert not _is_ats_from_ty_menu_label("Form 168")
 
 
+def test_html_tax_year_selected_requires_year_text() -> None:
+    """Radios alone must not count as Tax Year selected (wrong year still unlocks them)."""
+    from app.portal.actions.download_form168_txt import _html_tax_year_selected
+
+    class _FakeLoc:
+        def __init__(self, text: str = "", value: str = "") -> None:
+            self._text = text
+            self._value = value
+            self.first = self
+
+        async def count(self) -> int:
+            return 1 if (self._text or self._value) else 0
+
+        async def inner_text(self, timeout: int = 800) -> str:  # noqa: ARG002
+            return self._text
+
+        async def input_value(self, timeout: int = 500) -> str:  # noqa: ARG002
+            if not self._value:
+                raise RuntimeError("no value")
+            return self._value
+
+    class _FakePage:
+        def __init__(self, select_text: str = "", select_value: str = "") -> None:
+            self._select = _FakeLoc(select_text, select_value)
+
+        def locator(self, sel: str):
+            if sel == "select":
+                return self._select
+            return _FakeLoc()
+
+        def get_by_label(self, _label):
+            return _FakeLoc()
+
+    assert asyncio.run(_html_tax_year_selected(_FakePage(select_text="2025-26"), "2026-27")) is False
+    assert asyncio.run(_html_tax_year_selected(_FakePage(select_text="2026-27"), "2026-27")) is True
+    assert asyncio.run(
+        _html_tax_year_selected(_FakePage(select_value="2026-27"), "2026-27")
+    ) is True
+    # Empty / help-length text must not match.
+    assert asyncio.run(_html_tax_year_selected(_FakePage(), "2026-27")) is False
+
+
 def test_download_26as_txt_registered() -> None:
     from app.portal.workflows.registry import get_runner
 

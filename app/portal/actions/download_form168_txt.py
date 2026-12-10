@@ -220,38 +220,11 @@ async def _find_tax_year_option(page: Page, year: str):
     return None
 
 
-async def _radios_enabled(page: Page) -> bool:
-    """On form26AsAtsScreen, access radios enable only after Tax Year is chosen."""
-    for loc in (
-        page.get_by_role("radio", name=_DOWNLOAD_TEXT),
-        page.get_by_label(_DOWNLOAD_TEXT),
-        page.locator("mat-radio-button, .mat-mdc-radio-button, input[type='radio']").filter(
-            has_text=_DOWNLOAD_TEXT
-        ),
-        page.locator("label").filter(has_text=_DOWNLOAD_TEXT),
-    ):
-        try:
-            if await loc.count() == 0:
-                continue
-            target = loc.first
-            disabled = await target.get_attribute("disabled")
-            aria_disabled = await target.get_attribute("aria-disabled")
-            cls = (await target.get_attribute("class")) or ""
-            if disabled is not None or aria_disabled == "true" or "disabled" in cls.lower():
-                continue
-            # Also treat enabled input descendants.
-            try:
-                if await target.is_enabled(timeout=500):
-                    return True
-            except Exception:
-                return True
-        except Exception:
-            continue
-    return False
-
-
 async def _html_tax_year_selected(page: Page, year: str) -> bool:
-    """True when the Tax Year control shows ``year`` (not sidebar help text)."""
+    """True when the Tax Year control shows ``year`` (not sidebar help text).
+
+    Do **not** infer success from radios being enabled — any year unlocks them.
+    """
     try:
         for loc in (
             page.locator("select"),
@@ -280,8 +253,7 @@ async def _html_tax_year_selected(page: Page, year: str) -> bool:
                 pass
     except Exception:
         pass
-    # Radios unlocking is the most reliable post-select signal on this screen.
-    return await _radios_enabled(page)
+    return False
 
 
 async def _click_tax_year_option(page: Page, year: str) -> bool:
@@ -380,7 +352,8 @@ async def _select_tax_year_html(page: Page, year: str) -> str | None:
                     await page.wait_for_timeout(200)
                     if await _html_tax_year_selected(page, year):
                         return "selected"
-                return "selected"
+                # Click registered but control never showed the requested year.
+                return "drift"
         except Exception:
             continue
     return None
