@@ -45,7 +45,9 @@ _MONTH_ABBRS = (
     "Jan", "Feb", "Mar", "Apr", "May", "Jun",
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 )
-_CAPTCHA_ERROR_GRACE_S = 0.6
+# Keep a short grace so a transient snackbar does not burn a retry, but long
+# enough that static modal copy is not treated as an immediate rejection.
+_CAPTCHA_ERROR_GRACE_S = 1.5
 _RETRY_SETTLE_MS = 1_000
 
 _INSTRUCTIONS_DOWNLOAD_BTN_RE = re.compile(r"Download\s+AIS\s*/\s*TIS", re.I)
@@ -58,11 +60,12 @@ _CAPTCHA_MODAL_TEXT_RE = re.compile(
     r"Please\s+download\s+JSON\s+file|data\s+on\s+the\s+utility", re.I
 )
 _NO_DATA_RE = re.compile(r"No\s+data\s+available\s+for\s+the\s+selected", re.I)
+# Keep this specific: phrases like "please enter captcha" / "captcha required" /
+# "verification failed" appear in static dialog copy and must not burn retries.
 _INVALID_CAPTCHA_RE = re.compile(
     r"invalid\s+captcha|incorrect\s+captcha|captcha\s+does\s+not\s+match|"
     r"enter\s+valid\s+captcha|captcha\s+is\s+invalid|wrong\s+captcha|"
-    r"captcha\s+mismatch|please\s+enter\s+captcha|captcha\s+required|"
-    r"verification\s+failed|security\s+code\s+(?:is\s+)?(?:invalid|incorrect)",
+    r"captcha\s+mismatch|security\s+code\s+(?:is\s+)?(?:invalid|incorrect)",
     re.I,
 )
 _LARGE_FILE_QUEUED_RE = re.compile(
@@ -543,16 +546,15 @@ async def _wait_download_or_reject(
 ) -> tuple[Any | None, str]:
     """Wait for a direct file download, Activity History notice, no-data, or captcha reject.
 
-    The AIS portal often rejects a wrong captcha by refreshing the image (and
-    sometimes only a snackbar) without durable "invalid captcha" dialog text.
-    Treat a captcha ``src`` change as rejection so we retry instead of waiting
-    the full download timeout and surfacing a generic Proceed failure.
+    Wrong captchas are confirmed by durable invalid-captcha feedback (after a
+    short grace) or by the portal clearing the input *and* refreshing the image.
+    A lone captcha ``src`` change without spinner is not enough — the image can
+    rotate while a slow download is still starting.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _DOWNLOAD_TIMEOUT_S
     error_seen_at: float | None = None
     last_text = ""
-    src_changed_at: float | None = None
 
     while loop.time() < deadline:
         if future.done():
@@ -572,27 +574,13 @@ async def _wait_download_or_reject(
         else:
             error_seen_at = None
 
-        if previous_src:
-            current_src = await _captcha_image_src(captcha_dialog)
-            if current_src and current_src != previous_src:
-                if src_changed_at is None:
-                    src_changed_at = loop.time()
-                # Give a download a brief chance in case the image also rotated.
-                elif loop.time() - src_changed_at >= 1.0 and not await _spinner_visible(
-                    page
-                ):
-                    marker = feedback or "invalid captcha (image refreshed after Proceed)"
-                    return None, marker
-            else:
-                src_changed_at = None
-
-        # If the portal cleared the input after Proceed, captcha was rejected.
+        # Portal clears the answer and rotates the image on a hard captcha reject.
         try:
-            if await captcha_dialog.is_visible():
+            if await captcha_dialog.is_visible() and previous_src:
                 value = await captcha_dialog.locator(
                     "input[type='text'], input:not([type='hidden'])"
                 ).first.input_value()
-                if value == "" and previous_src:
+                if value == "":
                     current_src = await _captcha_image_src(captcha_dialog)
                     if current_src and current_src != previous_src:
                         return None, feedback or "invalid captcha (input cleared)"
