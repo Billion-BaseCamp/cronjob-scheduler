@@ -4,8 +4,11 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from nucleus.models import Client
-from nucleus.models.portal_automation import PortalAutomationJob
-from sqlalchemy import and_, case, exists, func, not_, select, text, update
+from nucleus.models.portal_automation import (
+    PortalAutomationBatch,
+    PortalAutomationJob,
+)
+from sqlalchemy import and_, case, exists, func, not_, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 # Matches ``cron`` and ``cron-silent``. Advisors' manual checks are claimed first.
@@ -50,13 +53,21 @@ def queued_claim_statement():
     )
     return (
         select(PortalAutomationJob)
+        .outerjoin(
+            PortalAutomationBatch,
+            PortalAutomationJob.batch_id == PortalAutomationBatch.id,
+        )
         .where(
             PortalAutomationJob.status == "queued",
             PortalAutomationJob.client_id.notin_(running_clients),
+            or_(
+                PortalAutomationBatch.id.is_(None),
+                PortalAutomationBatch.paused_at.is_(None),
+            ),
         )
         .order_by(claim_rank, PortalAutomationJob.created_at.asc())
         .limit(1)
-        .with_for_update(skip_locked=True)
+        .with_for_update(skip_locked=True, of=PortalAutomationJob)
     )
 
 
@@ -94,6 +105,16 @@ async def claim_next_queued(
     if still_busy:
         await db.rollback()
         return None
+
+    if row.batch_id is not None:
+        paused_at = await db.scalar(
+            select(PortalAutomationBatch.paused_at).where(
+                PortalAutomationBatch.id == row.batch_id
+            )
+        )
+        if paused_at is not None:
+            await db.rollback()
+            return None
 
     now = _now()
     row.status = "running"
