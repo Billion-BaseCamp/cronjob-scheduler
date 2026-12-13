@@ -18,6 +18,7 @@ async def test_claim_skips_when_client_already_running(monkeypatch) -> None:
     queued = SimpleNamespace(
         id=uuid4(),
         client_id=client_id,
+        batch_id=None,
         status="queued",
         attempt=0,
         worker_id=None,
@@ -54,6 +55,50 @@ async def test_claim_skips_when_client_already_running(monkeypatch) -> None:
     db.commit.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_claim_skips_a_paused_batch(monkeypatch) -> None:
+    pytest.importorskip("sqlalchemy")
+    from datetime import datetime, timezone
+
+    from app.portal import store
+
+    queued = SimpleNamespace(
+        id=uuid4(),
+        client_id=uuid4(),
+        batch_id=uuid4(),
+        status="queued",
+        attempt=0,
+        worker_id=None,
+        started_at=None,
+        updated_at=None,
+        waiting_since=None,
+    )
+
+    async def fake_execute(stmt, params=None):
+        result = MagicMock()
+        result.scalars.return_value.first.return_value = queued
+        return result
+
+    calls = {"n": 0}
+
+    async def fake_scalar(stmt):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return datetime.now(timezone.utc)
+
+    db = AsyncMock()
+    db.execute = fake_execute
+    db.scalar = fake_scalar
+    db.rollback = AsyncMock()
+    db.commit = AsyncMock()
+
+    claimed = await store.claim_next_queued(db, "worker-1")
+    assert claimed is None
+    db.rollback.assert_awaited()
+    db.commit.assert_not_awaited()
+
+
 def test_password_check_is_ordered_ahead_of_other_jobs() -> None:
     pytest.importorskip("sqlalchemy")
     from sqlalchemy.dialects import postgresql
@@ -75,3 +120,5 @@ def test_password_check_is_ordered_ahead_of_other_jobs() -> None:
     )
     assert "CHECK_PORTAL_PASSWORD" in compiled
     assert "cron%" in compiled
+    assert "paused_at" in compiled
+    assert "IS NULL" in compiled
