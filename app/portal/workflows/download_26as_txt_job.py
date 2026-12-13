@@ -35,7 +35,6 @@ from app.portal.evidence_step import (
     EVIDENCE_READ_PROFILE,
 )
 from app.portal.foreign_assets import normalize_pan
-from app.portal.page_open import PageAttempts, PageOpen, classify_tax_statement
 from app.portal.form_168_txt import (
     current_quarter_number,
     db_financial_year,
@@ -47,6 +46,7 @@ from app.portal.form_168_txt import (
     sha256_hex,
 )
 from app.portal.form_168_upload import Form168StoreError, remember_form_168_upload
+from app.portal.page_open import PageAttempts, PageOpen, classify_tax_statement
 from app.portal.store import get_client
 from app.portal.workflows.filed_return_status_job import _apply_login_outcome
 from nucleus.models.advance_tax_models.advance_tax_26as_upload import AdvanceTax26asUpload

@@ -822,10 +822,6 @@ async def read_e_proceedings_notices(page: Page | None) -> NoticeHarvest:
         return _notice_page(await _read_e_proceedings_once(page))
 
     result = await PageAttempts(page).read(once)
-    if result.kind == EMPTY and (
-        not isinstance(result.value, NoticeHarvest) or not result.value.ok
-    ):
-        return NoticeHarvest(source=SOURCE, ok=True, notices=[], scrape_path="ui")
     if isinstance(result.value, NoticeHarvest):
         return result.value
     return NoticeHarvest(

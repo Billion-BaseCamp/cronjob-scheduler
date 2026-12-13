@@ -104,6 +104,7 @@ class FiledReturnStatus:
     # False when the list never appeared, or View Details did not open.
     # A loaded list with no return for the year stays True.
     page_settled: bool = True
+    details_failed: bool = False
 
 
 def _ay_heading_pattern(assessment_year: str) -> re.Pattern[str]:
@@ -120,6 +121,25 @@ def parse_filing_date(text: str) -> Optional[datetime]:
         _MONTHS[match.group(1)],
         int(match.group(2)),
     )
+
+
+async def filed_returns_show_no_cards(page: Page | None) -> bool:
+    """True when View Filed Returns is up and the list has no cards.
+
+    A client with no filings can land on this page with an empty list.
+    A page that never showed the heading is not an empty list.
+    """
+    if page is None:
+        return False
+    heading = page.locator("mat-label.ServiceHeading").filter(
+        has_text="View Filed Returns"
+    )
+    try:
+        if await heading.count() == 0 or not await heading.first.is_visible():
+            return False
+    except PlaywrightError:
+        return False
+    return await page.locator(CARD_SELECTOR).count() == 0
 
 
 async def wait_for_filed_returns_page(page: Page) -> bool:
@@ -715,7 +735,9 @@ async def read_status_for_assessment_year(
         return _not_found(ay)
 
     if not await _open_view_details(card, page):
-        return FiledReturnStatus(ay, False, False, "details", (), page_settled=False)
+        return FiledReturnStatus(
+            ay, False, False, None, (), page_settled=False, details_failed=True
+        )
 
     lifecycle = page.locator(LIFECYCLE_SELECTOR)
     labels = await _step_labels(lifecycle)
@@ -763,12 +785,12 @@ def not_filed_outcome(result: dict[str, object]) -> tuple[str, str] | None:
 def status_as_result(status: FiledReturnStatus) -> dict[str, object]:
     """Shape stored on job.result. Does not write filing_status."""
     if not status.page_settled:
-        details = status.portal_status == "details"
         return {
             "assessment_year": status.assessment_year,
             "e_verified": None,
-            "itr_status": "details_unsettled" if details else "page_unsettled",
+            "itr_status": "details_unsettled" if status.details_failed else "page_unsettled",
             "page_settled": False,
+            "details_failed": status.details_failed,
         }
     if not status.found:
         return {

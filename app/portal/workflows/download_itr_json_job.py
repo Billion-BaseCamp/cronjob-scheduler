@@ -22,6 +22,8 @@ from app.portal.actions.read_filed_return_status import (
     FILTER_APPLIED,
     ITR_NOT_FILED,
     _apply_ay_filter,
+    filed_returns_show_no_cards,
+    no_filing_message,
 )
 from app.portal.actions.view_filed_returns import run_open_filed_returns
 from app.portal.evidence import JsonUploadError, upload_itr_file, upload_screenshot
@@ -329,6 +331,19 @@ async def run_download_itr_json_job(db, job, *, workflow: str) -> None:
 
                 downloaded = await attempts.read(_download_year)
                 scrape = downloaded.value
+                if (
+                    downloaded.kind == DRIFT
+                    and await filed_returns_show_no_cards(page)
+                ):
+                    scrape = ItrJsonScrape(
+                        assessment_year=year,
+                        cards=(),
+                        chosen=None,
+                        payload=None,
+                        file_format=itr_file_format(year),
+                        error_code=ITR_NOT_FILED,
+                        error_message=no_filing_message(year),
+                    )
                 if not isinstance(scrape, ItrJsonScrape):
                     failure = ("UI_DRIFT", "Filed-return cards did not load.")
                     break

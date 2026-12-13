@@ -158,6 +158,9 @@ class PageAttempts:
         self._retry = False
 
     async def read(self, read_once: ReadOnce) -> PageOpen:
+        # Each page, including each year in a multi-year job, gets its own three opens.
+        self.used = 0
+        self._retry = False
         last = PageOpen(UNSETTLED)
         while True:
             reopened = False

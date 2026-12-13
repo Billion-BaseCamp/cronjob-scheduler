@@ -163,6 +163,29 @@ async def test_three_opens_with_no_answer_stop() -> None:
     assert calls["n"] == 3
 
 
+async def test_a_second_read_gets_its_own_three_opens() -> None:
+    page = _Page()
+    calls = {"n": 0}
+    attempts = PageAttempts(page)
+
+    async def stuck(_reopened: bool) -> PageOpen:
+        calls["n"] += 1
+        return PageOpen(UNSETTLED, value=calls["n"])
+
+    first = await attempts.read(stuck)
+    assert first.kind == DRIFT
+    assert calls["n"] == 3
+
+    async def answers(_reopened: bool) -> PageOpen:
+        calls["n"] += 1
+        return PageOpen(EMPTY, empty_visible=True, value="none")
+
+    second = await attempts.read(answers)
+    assert second.kind == EMPTY
+    assert second.value == "none"
+    assert calls["n"] == 4
+
+
 async def test_a_portal_answer_does_not_open_the_page_again() -> None:
     page = _Page()
     calls = {"n": 0}

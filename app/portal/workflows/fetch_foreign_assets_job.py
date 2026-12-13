@@ -28,7 +28,6 @@ from app.portal.actions.logout import run_logout
 from app.portal.actions.open_foreign_assets import open_foreign_assets, run_ais_logout
 from app.portal.actions.read_my_profile import read_my_profile
 from app.portal.evidence import PdfUploadError, upload_pdf, upload_screenshot
-from app.portal.page_open import DRIFT, PageAttempts, PageOpen, classify_foreign_asset
 from app.portal.foreign_asset_status import (
     drop_replaced_keys,
     keys_to_replace,
@@ -45,6 +44,7 @@ from app.portal.foreign_assets import (
     foreign_assets_pdf_key,
     normalize_pan,
 )
+from app.portal.page_open import DRIFT, PageAttempts, PageOpen, classify_foreign_asset
 from app.portal.store import get_client
 from app.portal.workflows.filed_return_status_job import _apply_login_outcome
 
