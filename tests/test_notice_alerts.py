@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import pytest
 
@@ -85,6 +85,54 @@ def test_143_2_intimation_without_due_date_is_not_action() -> None:
 def test_no_response_letter_match_ignores_case_and_spacing() -> None:
     notice = _e_notice(submit=True, due=None, description="  [ITBA]no   RESPONSE\nletter ")
     assert notice_needs_action(notice) is True
+
+
+def test_139_9_counts_only_for_current_or_past_assessment_year() -> None:
+    # 13 Dec 2026 is in AY 2026-27. 2027-28 is the next year.
+    today = date(2026, 12, 13)
+
+    def row(ay: str | None) -> dict:
+        return _e_notice(
+            submit=True,
+            due="2026-10-16",
+            description="[ITBA]Defective return u/s 139(9)",
+            notice_section="139(9)",
+            assessment_year=ay,
+        )
+
+    assert notice_needs_action(row("2026-27"), today=today) is True
+    assert notice_needs_action(row("2025-26"), today=today) is True
+    assert notice_needs_action(row("2024-25"), today=today) is True
+    assert notice_needs_action(row("2027-28"), today=today) is False
+    assert notice_needs_action(row(None), today=today) is False
+    assert notice_needs_action(row("not-a-year"), today=today) is False
+
+    # The year gate applies only to 139(9). A future AY still counts for other sections.
+    other = _e_notice(
+        submit=True,
+        due="2026-10-16",
+        description="[ITBA]Notice u/s 142(1)",
+        notice_section="142(1)",
+        assessment_year="2027-28",
+    )
+    assert notice_needs_action(other, today=today) is True
+
+    # 139(9) still needs an open response. A filed one is not action required.
+    responded = row("2026-27")
+    responded["has_submit_response"] = False
+    assert notice_needs_action(responded, today=today) is False
+
+
+def test_139_9_year_follows_the_april_assessment_year() -> None:
+    notice = _e_notice(
+        submit=True,
+        due="2027-05-01",
+        description="[ITBA]Defective return u/s 139(9)",
+        notice_section="139(9)",
+        assessment_year="2027-28",
+    )
+    assert notice_needs_action(notice, today=date(2027, 3, 31)) is False
+    assert notice_needs_action(notice, today=date(2027, 4, 1)) is True
 
 
 def test_unreadable_due_date_still_counts() -> None:

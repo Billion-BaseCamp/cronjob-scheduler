@@ -178,6 +178,23 @@ def test_latest_notice_with_due_date_keeps_proceeding_actionable() -> None:
     assert notice_needs_action(notices[2]) is False
 
 
+def test_diagnose_139_9_future_year_is_not_action() -> None:
+    summary = diagnose_notice(
+        {
+            "source": "e_proceedings",
+            "notice_section": "139(9)",
+            "assessment_year": "2027-28",
+            "response_due_date": "2026-11-01",
+            "has_submit_response": True,
+            "description": "[ITBA]Defective return u/s 139(9)",
+        },
+        today=date(2026, 12, 13),
+    )
+    assert "139(9)" in summary
+    assert "2027-28" in summary
+    assert "not counted" in summary
+
+
 def test_diagnose_submit_response_without_due_date() -> None:
     summary = diagnose_notice(
         {
