@@ -101,6 +101,9 @@ class FiledReturnStatus:
     e_verified: bool
     portal_status: Optional[str]
     step_labels: tuple[str, ...]
+    # False when the list never appeared, or View Details did not open.
+    # A loaded list with no return for the year stays True.
+    page_settled: bool = True
 
 
 def _ay_heading_pattern(assessment_year: str) -> re.Pattern[str]:
@@ -690,7 +693,7 @@ async def read_status_for_assessment_year(
         )
     except PlaywrightTimeoutError:
         logger.warning("No filed-return cards on the page")
-        return _not_found(ay)
+        return FiledReturnStatus(ay, False, False, None, (), page_settled=False)
 
     if await _apply_ay_filter(page, ay) == FILTER_NOT_LISTED:
         logger.info("A.Y. %s is not in the filter list", ay)
@@ -712,7 +715,7 @@ async def read_status_for_assessment_year(
         return _not_found(ay)
 
     if not await _open_view_details(card, page):
-        return FiledReturnStatus(ay, True, False, None, ())
+        return FiledReturnStatus(ay, False, False, "details", (), page_settled=False)
 
     lifecycle = page.locator(LIFECYCLE_SELECTOR)
     labels = await _step_labels(lifecycle)
@@ -759,6 +762,14 @@ def not_filed_outcome(result: dict[str, object]) -> tuple[str, str] | None:
 
 def status_as_result(status: FiledReturnStatus) -> dict[str, object]:
     """Shape stored on job.result. Does not write filing_status."""
+    if not status.page_settled:
+        details = status.portal_status == "details"
+        return {
+            "assessment_year": status.assessment_year,
+            "e_verified": None,
+            "itr_status": "details_unsettled" if details else "page_unsettled",
+            "page_settled": False,
+        }
     if not status.found:
         return {
             "assessment_year": status.assessment_year,

@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.db.database import AsyncSessionLocal
-from app.portal.actions.download_form168_txt import download_form168_txt
+from app.portal.actions.download_form168_txt import Form168TxtResult, download_form168_txt
 from app.portal.actions.login import run_login
 from app.portal.actions.login_outcomes import LoginOutcome
 from app.portal.actions.logout import run_logout
@@ -35,6 +35,7 @@ from app.portal.evidence_step import (
     EVIDENCE_READ_PROFILE,
 )
 from app.portal.foreign_assets import normalize_pan
+from app.portal.page_open import PageAttempts, PageOpen, classify_tax_statement
 from app.portal.form_168_txt import (
     current_quarter_number,
     db_financial_year,
@@ -304,16 +305,47 @@ async def run_download_26as_txt_job(db, job, *, workflow: str) -> None:
                 return
 
             job.current_step = STEPS[2]
-            opened = await open_traces_ats(page)
-            traces_page = opened.page
-            if opened.error_code or traces_page is None:
+            traces_holder: dict[str, Any] = {"page": None, "opened": None}
+
+            async def _read_statement(_reopened: bool) -> PageOpen:
+                previous = traces_holder["page"]
+                if previous is not None and previous is not page:
+                    try:
+                        await previous.close()
+                    except Exception:
+                        logger.warning(
+                            "Could not close the previous TRACES tab", exc_info=True
+                        )
+                    traces_holder["page"] = None
+                opened_now = await open_traces_ats(page)
+                traces_holder["opened"] = opened_now
+                target = opened_now.page
+                traces_holder["page"] = target
+                if opened_now.error_code or target is None:
+                    return PageOpen(kind="unsettled", value=opened_now)
+                job.current_step = STEPS[3]
+                found = await download_form168_txt(target, tax_year)
+                kind = classify_tax_statement(found.status)
+                return PageOpen(
+                    kind=kind,
+                    empty_visible=kind == "empty",
+                    value=found,
+                )
+
+            read = await PageAttempts(page).read(_read_statement)
+            traces_page = traces_holder["page"]
+            if not isinstance(read.value, Form168TxtResult):
+                opened_now = traces_holder["opened"]
                 await _fail_after_login(
                     job,
                     page,
                     traces_page or page,
                     EVIDENCE_OPEN_FORM_168,
-                    error_code=opened.error_code or "UI_DRIFT",
-                    message=opened.message or "Could not open Form 168 / TRACES.",
+                    error_code=getattr(opened_now, "error_code", None) or "UI_DRIFT",
+                    message=(
+                        getattr(opened_now, "message", None)
+                        or "Could not open Form 168 / TRACES."
+                    ),
                     payload=_result(
                         workflow,
                         tax_year=tax_year,
@@ -326,8 +358,7 @@ async def run_download_26as_txt_job(db, job, *, workflow: str) -> None:
                 )
                 return
 
-            job.current_step = STEPS[3]
-            scrape = await download_form168_txt(traces_page, tax_year)
+            scrape = read.value
             await _attach_evidence(job, traces_page, EVIDENCE_DOWNLOAD_26AS_TXT)
 
             s3_key: str | None = None

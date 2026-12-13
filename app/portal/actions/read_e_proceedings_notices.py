@@ -24,6 +24,12 @@ from app.portal.actions.pending_actions_hub import (
     open_e_proceedings_for_your_action,
 )
 from app.portal.notice_diagnosis import attach_summaries
+from app.portal.page_open import (
+    EMPTY,
+    PageAttempts,
+    PageOpen,
+    classify_notice_harvest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -712,7 +718,7 @@ async def _harvest_proceeding(
     return True, latest
 
 
-async def read_e_proceedings_notices(page: Page | None) -> NoticeHarvest:
+async def _read_e_proceedings_once(page: Page | None) -> NoticeHarvest:
     if settings.PORTAL_AUTOMATION_DRY_RUN:
         return NoticeHarvest(
             source=SOURCE,
@@ -800,4 +806,31 @@ async def read_e_proceedings_notices(page: Page | None) -> NoticeHarvest:
         ok=True,
         notices=enriched,
         scrape_path="ui",
+    )
+
+
+def _notice_page(harvest: NoticeHarvest) -> PageOpen:
+    kind = classify_notice_harvest(ok=harvest.ok, notice_count=len(harvest.notices))
+    return PageOpen(kind, empty_visible=kind == EMPTY, value=harvest)
+
+
+async def read_e_proceedings_notices(page: Page | None) -> NoticeHarvest:
+    if settings.PORTAL_AUTOMATION_DRY_RUN or page is None:
+        return await _read_e_proceedings_once(page)
+
+    async def once(_reopened: bool) -> PageOpen:
+        return _notice_page(await _read_e_proceedings_once(page))
+
+    result = await PageAttempts(page).read(once)
+    if result.kind == EMPTY and (
+        not isinstance(result.value, NoticeHarvest) or not result.value.ok
+    ):
+        return NoticeHarvest(source=SOURCE, ok=True, notices=[], scrape_path="ui")
+    if isinstance(result.value, NoticeHarvest):
+        return result.value
+    return NoticeHarvest(
+        source=SOURCE,
+        ok=False,
+        notices=[],
+        error="Could not open e-Proceedings → For your Action",
     )

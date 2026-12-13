@@ -23,7 +23,6 @@ _PAGE_TIMEOUT_MS = 20_000
 _POPUP_TIMEOUT_S = 30.0
 _POLL_MS = 250
 
-DASHBOARD_SELECTOR = "a#Dashboard"
 E_FILE_SELECTOR = "a#e-File"
 _MENU_ITEM = "button.mat-mdc-menu-item"
 
@@ -109,21 +108,9 @@ async def _take_opened_page(page: Page, opened: list[Page]) -> Page | None:
 
 async def _go_dashboard(page: Page) -> None:
     """My Profile / deep links hide dashboard tiles — ATS lives under e-File there."""
-    if "/dashboard" in (page.url or "") and "myProfile" not in (page.url or ""):
-        return
-    dash = page.locator(DASHBOARD_SELECTOR)
-    try:
-        if await dash.count() and await dash.first.is_visible(timeout=2_000):
-            logger.info("Opening Dashboard before Form 168 / ATS")
-            await dash.first.click()
-            try:
-                await page.wait_for_url(
-                    re.compile(r".*#/dashboard(?:$|/|\?)"), timeout=5_000
-                )
-            except PlaywrightTimeout:
-                await page.wait_for_timeout(800)
-    except PlaywrightTimeout:
-        logger.warning("Dashboard control not clickable url=%s", page.url)
+    from app.portal.page_open import return_to_dashboard
+
+    await return_to_dashboard(page)
 
 
 def _is_ats_from_ty_menu_label(text: str | None) -> bool:

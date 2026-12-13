@@ -27,6 +27,7 @@ from app.portal.evidence_step import (
     primary_evidence_step,
 )
 from app.portal.filing_status import maybe_promote_e_verified
+from app.portal.page_open import DRIFT, PageAttempts, PageOpen
 from app.portal.store import get_client
 
 logger = logging.getLogger(__name__)
@@ -276,21 +277,36 @@ async def run_filed_return_status_job(
                 return
 
             job.current_step = STEPS[1]
-            opened = await run_open_filed_returns(page)
-            if not opened:
+
+            async def _read_status(_reopened: bool) -> PageOpen:
+                opened = await run_open_filed_returns(page)
+                if not opened:
+                    return PageOpen(kind="unsettled")
+                status = await read_itr_status(page, job.assessment_year)
+                if status.get("page_settled") is False:
+                    return PageOpen(kind="unsettled", value=status)
+                if not_filed_outcome(status):
+                    return PageOpen(kind="empty", empty_visible=True, value=status)
+                return PageOpen(kind="data", value=status)
+
+            read = await PageAttempts(page).read(_read_status)
+            if read.kind == DRIFT:
                 await _attach_evidence(job, page, EVIDENCE_FILED_RETURNS)
                 await run_logout(page)
-                _fail(
-                    job,
-                    error_code="UI_DRIFT",
-                    message=(
+                seen = read.value if isinstance(read.value, dict) else {}
+                if seen.get("itr_status") == "details_unsettled":
+                    message = "View Details did not open on the filed return."
+                elif seen.get("page_settled") is False:
+                    message = "Filed-return cards did not load."
+                else:
+                    message = (
                         "Could not open e-File → Income Tax Returns → "
                         "View Filed Returns."
-                    ),
-                )
+                    )
+                _fail(job, error_code="UI_DRIFT", message=message)
                 return
 
-            status = await read_itr_status(page, job.assessment_year)
+            status = read.value
             lifecycle = await _lifecycle_visible(page)
             await _attach_evidence(
                 job,

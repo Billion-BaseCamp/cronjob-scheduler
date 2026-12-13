@@ -22,6 +22,7 @@ from app.portal.evidence_step import (
     EVIDENCE_LOGIN,
 )
 from app.portal.form67_filed import maybe_apply_form67_filed
+from app.portal.page_open import DRIFT, PageAttempts, PageOpen, classify_form67
 from app.portal.store import get_client
 from app.portal.workflows.filed_return_status_job import _apply_login_outcome
 
@@ -113,57 +114,57 @@ async def run_check_form67_job(db, job, *, workflow: str) -> None:
                 return
 
             job.current_step = STEPS[1]
-            opened = await run_open_form67_year_list(page)
-            if opened == "drift":
+
+            async def _read_form67(_reopened: bool) -> PageOpen:
+                opened_now = await run_open_form67_year_list(page)
+                if opened_now == "not_filed":
+                    found = {
+                        "assessment_year": (job.assessment_year or "").strip(),
+                        "form67_filed": False,
+                        "form67_status": None,
+                        "acknowledgement_no": None,
+                        "filing_date": None,
+                        "filing_type": None,
+                        "filed_by": None,
+                    }
+                elif opened_now == "opened":
+                    found = await read_form67_status(page, job.assessment_year)
+                else:
+                    found = None
+                kind = classify_form67(opened_now, found if isinstance(found, dict) else None)
+                return PageOpen(
+                    kind=kind,
+                    empty_visible=kind == "empty",
+                    value={"opened": opened_now, "status": found},
+                )
+
+            read = await PageAttempts(page).read(_read_form67)
+            opened = "drift"
+            status: dict[str, Any] = {}
+            if isinstance(read.value, dict):
+                opened = str(read.value.get("opened") or "drift")
+                raw_status = read.value.get("status")
+                if isinstance(raw_status, dict):
+                    status = raw_status
+            if read.kind == DRIFT:
                 await _attach_evidence(job, page, EVIDENCE_FILED_FORMS)
                 await run_logout(page)
-                _fail(
-                    job,
-                    error_code="UI_DRIFT",
-                    message=(
-                        "Could not open e-File → Income Tax Forms → "
-                        "View Filed Forms → Form 67."
-                    ),
-                )
-                return
-
-            if opened == "not_filed":
-                status = {
-                    "assessment_year": (job.assessment_year or "").strip(),
-                    "form67_filed": False,
-                    "form67_status": None,
-                    "acknowledgement_no": None,
-                    "filing_date": None,
-                    "filing_type": None,
-                    "filed_by": None,
-                }
-            else:
-                status = await read_form67_status(page, job.assessment_year)
-
-            if status.get("filter_failed") or status.get("details_failed"):
-                await _attach_evidence(job, page, EVIDENCE_FILED_FORMS)
-                await run_logout(page)
-                _fail(
-                    job,
-                    error_code="UI_DRIFT",
-                    message=(
-                        "Form 67 year list opened, but the assessment-year "
-                        "filter or View Details did not complete."
-                    ),
-                )
-                return
-
-            if status.get("activity_verdict") == "mismatch":
-                await _attach_evidence(job, page, EVIDENCE_FORM67)
-                await run_logout(page)
-                _fail(
-                    job,
-                    error_code="UI_DRIFT",
-                    message=(
+                if status.get("activity_verdict") == "mismatch":
+                    message = (
                         "View Details did not show Form 67 for this "
                         "assessment year."
-                    ),
-                )
+                    )
+                elif status.get("filter_failed") or status.get("details_failed"):
+                    message = (
+                        "Form 67 year list opened, but the assessment-year "
+                        "filter or View Details did not complete."
+                    )
+                else:
+                    message = (
+                        "Could not open e-File → Income Tax Forms → "
+                        "View Filed Forms → Form 67."
+                    )
+                _fail(job, error_code="UI_DRIFT", message=message)
                 return
 
             on_activity = await _activity_visible(page)

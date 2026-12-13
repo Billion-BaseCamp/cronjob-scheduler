@@ -349,8 +349,8 @@ async def download_itr_json(page: Page, assessment_year: str) -> ItrJsonScrape:
         logger.warning("No filed-return cards on the page")
         return _empty(
             ay,
-            error_code=ITR_NOT_FILED,
-            error_message=no_filing_message(ay),
+            error_code="UI_DRIFT",
+            error_message="Filed-return cards did not load.",
         )
 
     filtered = await _apply_ay_filter(page, ay)
