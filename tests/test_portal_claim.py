@@ -99,16 +99,22 @@ async def test_claim_skips_a_paused_batch(monkeypatch) -> None:
     db.commit.assert_not_awaited()
 
 
-def test_password_check_is_ordered_ahead_of_other_jobs() -> None:
+def test_single_jobs_are_claimed_before_batches() -> None:
     pytest.importorskip("sqlalchemy")
+    from uuid import uuid4
+
     from sqlalchemy.dialects import postgresql
 
     from app.portal.store import PASSWORD_CHECK_WORKFLOW, claim_rank_for
 
+    batch_id = uuid4()
     assert claim_rank_for(PASSWORD_CHECK_WORKFLOW, "advisor-1") == 0
-    assert claim_rank_for("CHECK_ITR_VERIFICATION", "advisor-1") == 1
-    assert claim_rank_for(PASSWORD_CHECK_WORKFLOW, "cron-silent") == 2
-    assert claim_rank_for("CHECK_ITR_VERIFICATION", "cron") == 2
+    assert claim_rank_for("DOWNLOAD_AIS_JSON", "advisor-1") == 1
+    assert claim_rank_for("DOWNLOAD_26AS_TXT", "advisor-1") == 1
+    assert claim_rank_for(PASSWORD_CHECK_WORKFLOW, "advisor-1", batch_id) == 2
+    assert claim_rank_for("DOWNLOAD_AIS_JSON", "advisor-1", batch_id) == 2
+    assert claim_rank_for(PASSWORD_CHECK_WORKFLOW, "cron-silent", batch_id) == 3
+    assert claim_rank_for("CHECK_OUTSTANDING_DEMAND", "cron", batch_id) == 3
 
     from app.portal import store
 
@@ -120,5 +126,6 @@ def test_password_check_is_ordered_ahead_of_other_jobs() -> None:
     )
     assert "CHECK_PORTAL_PASSWORD" in compiled
     assert "cron%" in compiled
+    assert "batch_id IS NULL" in compiled
     assert "paused_at" in compiled
     assert "IS NULL" in compiled
