@@ -17,29 +17,34 @@ def _change(**overrides):
         "source": "e_proceedings",
         "status": "completed",
         "error_code": None,
-        "pending_count": 2,
+        "open_count": 2,
         "monthly": False,
     }
     values.update(overrides)
     return watchlist_change(**values)
 
 
-def test_any_completed_check_with_pending_notices_adds_the_client() -> None:
+def test_any_completed_check_with_open_proceedings_adds_the_client() -> None:
     assert _change() == ADD
     assert _change(monthly=True) == ADD
 
 
-def test_only_a_monthly_check_with_nothing_pending_removes() -> None:
-    assert _change(pending_count=0, monthly=True) == REMOVE
-    assert _change(pending_count=0, monthly=False) is None
+def test_only_a_monthly_check_with_no_open_proceedings_removes() -> None:
+    assert _change(open_count=0, monthly=True) == REMOVE
+    assert _change(open_count=0, monthly=False) is None
+
+
+def test_missing_open_count_changes_nothing() -> None:
+    assert _change(open_count=None) is None
+    assert _change(open_count=None, monthly=True) is None
 
 
 def test_failed_checks_and_other_sources_change_nothing() -> None:
     assert _change(status="failed", error_code="UI_DRIFT") is None
-    assert _change(status="failed", error_code="UI_DRIFT", monthly=True, pending_count=0) is None
+    assert _change(status="failed", error_code="UI_DRIFT", monthly=True, open_count=0) is None
     assert _change(status="waiting_for_password", error_code="MISSING_PASSWORD") is None
     assert _change(source="outstanding_demand") is None
-    assert _change(source="outstanding_demand", pending_count=0, monthly=True) is None
+    assert _change(source="outstanding_demand", open_count=0, monthly=True) is None
 
 
 class _Capture:
@@ -108,14 +113,19 @@ def calls(monkeypatch) -> list[str]:
 
 @pytest.fixture
 def sync(monkeypatch):
-    def run(job, notices, *, monthly: bool, error_code=None):
+    def run(job, notices, *, monthly: bool, error_code=None, open_count=None):
         async def is_monthly(db, job):
             return monthly
 
         monkeypatch.setattr(notice_watchlist, "_is_monthly", is_monthly)
         return asyncio.run(
             notice_watchlist.sync_watchlist(
-                _Db(), job, "e_proceedings", notices=notices, error_code=error_code
+                _Db(),
+                job,
+                "e_proceedings",
+                notices=notices,
+                error_code=error_code,
+                open_count=open_count,
             )
         )
 
@@ -131,20 +141,38 @@ def _job(status: str = "completed"):
     return types.SimpleNamespace(id=uuid4(), client_id=uuid4(), status=status)
 
 
-def test_weekly_or_hand_run_clean_result_keeps_the_client(sync, calls) -> None:
-    assert sync(_job(), [], monthly=False) is None
+def test_weekly_or_hand_run_with_no_open_proceedings_keeps_the_client(sync, calls) -> None:
+    assert sync(_job(), [], monthly=False, open_count=0) is None
     assert calls == []
 
 
-def test_monthly_clean_result_removes(sync, calls) -> None:
-    assert sync(_job(), [], monthly=True) == REMOVE
+def test_monthly_with_no_open_proceedings_removes(sync, calls) -> None:
+    assert sync(_job(), [], monthly=True, open_count=0) == REMOVE
     assert calls == ["remove"]
 
 
-def test_pending_notice_adds_whatever_started_the_job(sync, calls) -> None:
-    assert sync(_job(), _PENDING, monthly=False) == ADD
-    assert sync(_job(), _PENDING, monthly=True) == ADD
+def test_open_proceeding_adds_even_when_nothing_is_action_required(sync, calls) -> None:
+    responded = [
+        {
+            "source": "e_proceedings",
+            "has_submit_response": False,
+            "response_due_date": "2026-10-20",
+        }
+    ]
+    assert sync(_job(), responded, monthly=False, open_count=1) == ADD
+    assert sync(_job(), responded, monthly=True, open_count=1) == ADD
     assert calls == ["add", "add"]
+
+
+def test_action_required_notice_still_adds_when_for_your_action_is_open(sync, calls) -> None:
+    assert sync(_job(), _PENDING, monthly=False, open_count=1) == ADD
+    assert sync(_job(), _PENDING, monthly=True, open_count=1) == ADD
+    assert calls == ["add", "add"]
+
+
+def test_missing_open_count_does_not_use_action_required(sync, calls) -> None:
+    assert sync(_job(), _PENDING, monthly=True) is None
+    assert calls == []
 
 
 def test_failed_job_changes_nothing(sync, calls) -> None:

@@ -2,13 +2,15 @@
 
 The list holds at most one active row per client:
 
-- Any completed check that finds a notice needing action adds the client
-  (reason ``action_required``), whoever started it.
-- Only a completed monthly check that finds nothing pending removes the
-  client. Weekly and hand-run checks never remove; until the next monthly run
-  only an advisor or admin can take a client off.
+- Any completed check with one or more proceedings on For your Action adds
+  the client (reason ``action_required``), whoever started it. Action
+  required is a separate count and does not decide the list.
+- Only a completed monthly check with zero proceedings on For your Action
+  removes the client. Weekly and hand-run checks never remove; until the
+  next monthly run only an advisor or admin can take a client off.
 - Rows an advisor added (reason ``manual``) are never removed by a check.
-- Failed, waiting, and incomplete checks change nothing.
+- Failed, waiting, and incomplete checks change nothing. A missing open
+  count is treated as incomplete.
 """
 
 from __future__ import annotations
@@ -21,7 +23,6 @@ from uuid import uuid4
 from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert
 
-from app.portal.notice_alerts import actionable_notices
 from app.portal.notice_schedule import REASON_ACTION_REQUIRED, RUN_E_PROCEEDINGS_MONTHLY
 
 logger = logging.getLogger(__name__)
@@ -36,12 +37,14 @@ def watchlist_change(
     source: str,
     status: Optional[str],
     error_code: Optional[str],
-    pending_count: int,
+    open_count: Optional[int],
     monthly: bool,
 ) -> Optional[str]:
     if source != SOURCE or error_code or status != "completed":
         return None
-    if pending_count > 0:
+    if open_count is None:
+        return None
+    if open_count > 0:
         return ADD
     return REMOVE if monthly else None
 
@@ -103,20 +106,23 @@ async def sync_watchlist(
     *,
     notices: Optional[list[dict[str, Any]]],
     error_code: Optional[str],
+    open_count: Optional[int] = None,
 ) -> Optional[str]:
     """Apply the add/remove rule. Errors are logged; they never fail the job."""
     status = getattr(job, "status", None)
     if source != SOURCE or error_code or status != "completed":
         return None
-    pending_count = len(actionable_notices(notices))
+    if open_count is None:
+        logger.error("Watchlist skipped for job %s: For your Action count missing", job.id)
+        return None
     try:
         async with db.begin_nested():
             change = watchlist_change(
                 source=source,
                 status=status,
                 error_code=error_code,
-                pending_count=pending_count,
-                monthly=pending_count == 0 and await _is_monthly(db, job),
+                open_count=open_count,
+                monthly=open_count == 0 and await _is_monthly(db, job),
             )
             if change == ADD:
                 await _add(db, job)
