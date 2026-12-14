@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.core.config import settings
-from app.portal.actions.download_itr_json import download_itr_json
+from app.portal.actions.download_itr_json import ItrJsonScrape, download_itr_json
 from app.portal.actions.login import run_login
 from app.portal.actions.login_outcomes import LoginOutcome
 from app.portal.actions.logout import run_logout
@@ -22,6 +22,8 @@ from app.portal.actions.read_filed_return_status import (
     FILTER_APPLIED,
     ITR_NOT_FILED,
     _apply_ay_filter,
+    filed_returns_show_no_cards,
+    no_filing_message,
 )
 from app.portal.actions.view_filed_returns import run_open_filed_returns
 from app.portal.evidence import JsonUploadError, upload_itr_file, upload_screenshot
@@ -35,6 +37,12 @@ from app.portal.itr_json import (
     latest_filing,
 )
 from app.portal.itr_json_status import remember_itr_json_year
+from app.portal.page_open import (
+    DRIFT,
+    PageAttempts,
+    PageOpen,
+    classify_itr_download,
+)
 from app.portal.store import get_client
 from app.portal.workflows.filed_return_status_job import _apply_login_outcome
 
@@ -270,8 +278,15 @@ async def run_download_itr_json_job(db, job, *, workflow: str) -> None:
                 return
 
             job.current_step = STEPS[1]
-            opened = await run_open_filed_returns(page)
-            if not opened:
+            attempts = PageAttempts(page)
+
+            async def _open_list(_reopened: bool) -> PageOpen:
+                if await run_open_filed_returns(page):
+                    return PageOpen(kind="data")
+                return PageOpen(kind="unsettled")
+
+            listed = await attempts.read(_open_list)
+            if listed.kind == DRIFT:
                 await _attach_evidence(job, page, EVIDENCE_FILED_RETURNS)
                 await run_logout(page)
                 _fail(
@@ -288,7 +303,50 @@ async def run_download_itr_json_job(db, job, *, workflow: str) -> None:
             entries: list[dict[str, Any]] = []
             failure: tuple[str, str] | None = None
             for year in years:
-                scrape = await download_itr_json(page, year)
+
+                async def _download_year(_reopened: bool, year: str = year) -> PageOpen:
+                    if _reopened and not await run_open_filed_returns(page):
+                        return PageOpen(
+                            kind="unsettled",
+                            value=ItrJsonScrape(
+                                assessment_year=year,
+                                cards=(),
+                                chosen=None,
+                                payload=None,
+                                file_format=itr_file_format(year),
+                                error_code="UI_DRIFT",
+                                error_message=(
+                                    "Could not open e-File → Income Tax Returns → "
+                                    "View Filed Returns."
+                                ),
+                            ),
+                        )
+                    scrape = await download_itr_json(page, year)
+                    kind = classify_itr_download(scrape.error_code)
+                    return PageOpen(
+                        kind=kind,
+                        empty_visible=kind == "empty",
+                        value=scrape,
+                    )
+
+                downloaded = await attempts.read(_download_year)
+                scrape = downloaded.value
+                if (
+                    downloaded.kind == DRIFT
+                    and await filed_returns_show_no_cards(page)
+                ):
+                    scrape = ItrJsonScrape(
+                        assessment_year=year,
+                        cards=(),
+                        chosen=None,
+                        payload=None,
+                        file_format=itr_file_format(year),
+                        error_code=ITR_NOT_FILED,
+                        error_message=no_filing_message(year),
+                    )
+                if not isinstance(scrape, ItrJsonScrape):
+                    failure = ("UI_DRIFT", "Filed-return cards did not load.")
+                    break
                 scrape, s3_key = await _store_year(db, job, scrape)
                 entry = _result(
                     workflow,

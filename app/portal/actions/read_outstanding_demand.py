@@ -23,6 +23,13 @@ from app.portal.actions.read_e_proceedings_notices import (
     epoch_ms_to_date,
     parse_ui_date,
 )
+from app.portal.page_open import (
+    DATA,
+    EMPTY,
+    UNSETTLED,
+    PageAttempts,
+    PageOpen,
+)
 from app.portal.notice_diagnosis import attach_summaries
 
 logger = logging.getLogger(__name__)
@@ -470,12 +477,30 @@ async def _scrape_cards(page: Page) -> list[dict[str, Any]]:
     return [map_dom_card(raw) for raw in raw_cards or []]
 
 
-async def read_outstanding_demand(page: Page | None) -> NoticeHarvest:
-    if settings.PORTAL_AUTOMATION_DRY_RUN:
-        return NoticeHarvest(source=SOURCE, ok=True, notices=[], scrape_path="dry-run")
-    if page is None:
-        return NoticeHarvest(source=SOURCE, ok=False, notices=[], error="no page")
+def _empty_demand() -> NoticeHarvest:
+    return NoticeHarvest(source=SOURCE, ok=True, notices=[], scrape_path="ui")
 
+
+def _failed_demand(error: str) -> NoticeHarvest:
+    return NoticeHarvest(source=SOURCE, ok=False, notices=[], error=error)
+
+
+def _demand_from_open(result: PageOpen) -> NoticeHarvest:
+    harvest = result.value
+    answered = result.kind in {DATA, EMPTY}
+    if answered and isinstance(harvest, NoticeHarvest) and harvest.ok:
+        return harvest
+    if result.kind == EMPTY:
+        logger.info("Outstanding demand page has no records")
+        return _empty_demand()
+    if isinstance(result.value, NoticeHarvest):
+        return result.value
+    return _failed_demand(
+        "Outstanding demand page loaded but neither API data nor cards were found"
+    )
+
+
+async def _harvest_outstanding_demand_once(page: Page, _reopened: bool) -> PageOpen:
     payloads: list[Any] = []
     got_api = asyncio.Event()
 
@@ -492,16 +517,13 @@ async def read_outstanding_demand(page: Page | None) -> NoticeHarvest:
     try:
         opened = await open_response_to_outstanding_demand(page)
         if not opened:
-            return NoticeHarvest(
-                source=SOURCE,
-                ok=False,
-                notices=[],
-                error="Could not open Response to Outstanding Demand",
+            return PageOpen(
+                UNSETTLED,
+                value=_failed_demand("Could not open Response to Outstanding Demand"),
             )
         state = await _wait_for_demand_content(page, payloads, got_api)
         if state == "empty":
-            logger.info("Outstanding demand page has no records")
-            return NoticeHarvest(source=SOURCE, ok=True, notices=[], scrape_path="ui")
+            return PageOpen(EMPTY, empty_visible=True, value=_empty_demand())
         dom_rows = [] if state == "pending" else await _scrape_cards(page)
         if not payloads:
             logger.info("No outstandingDemand XHR captured; relying on DOM")
@@ -513,11 +535,17 @@ async def read_outstanding_demand(page: Page | None) -> NoticeHarvest:
 
     api_rows = demands_from_api_payload(payloads[-1]) if payloads else []
     if not payloads and not dom_rows:
-        return NoticeHarvest(
-            source=SOURCE,
-            ok=False,
-            notices=[],
-            error="Outstanding demand page loaded but neither API data nor cards were found",
+        page_text = await _visible_text(page.get_by_text(_NO_DEMAND_RE))
+        loading = await _demand_loading(page)
+        sentence = is_no_outstanding_demand_text(page_text)
+        if sentence and not loading:
+            return PageOpen(EMPTY, empty_visible=True, value=_empty_demand())
+        return PageOpen(
+            UNSETTLED,
+            empty_visible=sentence,
+            value=_failed_demand(
+                "Outstanding demand page loaded but neither API data nor cards were found"
+            ),
         )
 
     demands = merge_demands(api_rows, dom_rows)
@@ -528,9 +556,25 @@ async def read_outstanding_demand(page: Page | None) -> NoticeHarvest:
         len(dom_rows),
         len(demands),
     )
-    return NoticeHarvest(
-        source=SOURCE,
-        ok=True,
-        notices=attach_summaries(demands),
-        scrape_path=scrape_path,
+    return PageOpen(
+        DATA,
+        value=NoticeHarvest(
+            source=SOURCE,
+            ok=True,
+            notices=attach_summaries(demands),
+            scrape_path=scrape_path,
+        ),
     )
+
+
+async def read_outstanding_demand(page: Page | None) -> NoticeHarvest:
+    if settings.PORTAL_AUTOMATION_DRY_RUN:
+        return NoticeHarvest(source=SOURCE, ok=True, notices=[], scrape_path="dry-run")
+    if page is None:
+        return NoticeHarvest(source=SOURCE, ok=False, notices=[], error="no page")
+
+    async def once(reopened: bool) -> PageOpen:
+        return await _harvest_outstanding_demand_once(page, reopened)
+
+    result = await PageAttempts(page).read(once)
+    return _demand_from_open(result)

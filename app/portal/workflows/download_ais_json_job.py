@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from app.core.config import settings
-from app.portal.actions.download_ais_json import download_ais_json
+from app.portal.actions.download_ais_json import AisJsonDownloadResult, download_ais_json
 from app.portal.actions.login import run_login
 from app.portal.actions.login_outcomes import LoginOutcome
 from app.portal.actions.logout import run_logout
@@ -33,6 +33,7 @@ from app.portal.evidence_step import (
     EVIDENCE_READ_PROFILE,
 )
 from app.portal.foreign_assets import normalize_pan
+from app.portal.page_open import PageAttempts, PageOpen, classify_ais
 from app.portal.store import get_client
 from app.portal.workflows.filed_return_status_job import _apply_login_outcome
 
@@ -240,16 +241,47 @@ async def run_download_ais_json_job(db, job, *, workflow: str) -> None:
                 return
 
             job.current_step = STEPS[2]
-            opened = await open_ais_instructions(page, pan)
-            ais_page = opened.page
-            if opened.error_code or ais_page is None:
+            ais_holder: dict[str, Any] = {"page": None, "opened": None}
+
+            async def _read_ais(_reopened: bool) -> PageOpen:
+                previous = ais_holder["page"]
+                if previous is not None and previous is not page:
+                    try:
+                        await previous.close()
+                    except Exception:
+                        logger.warning("Could not close the previous AIS tab", exc_info=True)
+                    ais_holder["page"] = None
+                opened_now = await open_ais_instructions(page, pan)
+                ais_holder["opened"] = opened_now
+                target = opened_now.page
+                ais_holder["page"] = target
+                if opened_now.error_code or target is None:
+                    return PageOpen(kind="unsettled", value=opened_now)
+                job.current_step = STEPS[3]
+                found = await download_ais_json(target, fy)
+                kind = classify_ais(found.status)
+                return PageOpen(
+                    kind=kind,
+                    empty_visible=kind == "empty",
+                    value=found,
+                )
+
+            read = await PageAttempts(page).read(_read_ais)
+            ais_page = ais_holder["page"]
+            if not isinstance(read.value, AisJsonDownloadResult):
+                opened_now = ais_holder["opened"]
                 await _fail_after_login(
                     job,
                     page,
                     ais_page or page,
                     EVIDENCE_OPEN_AIS,
-                    error_code=opened.error_code or "UI_DRIFT",
-                    message=opened.message or "Could not open AIS portal.",
+                    error_code=(
+                        getattr(opened_now, "error_code", None) or "UI_DRIFT"
+                    ),
+                    message=(
+                        getattr(opened_now, "message", None)
+                        or "Could not open AIS portal."
+                    ),
                     payload=_result(
                         workflow,
                         financial_year=fy,
@@ -262,8 +294,7 @@ async def run_download_ais_json_job(db, job, *, workflow: str) -> None:
                 )
                 return
 
-            job.current_step = STEPS[3]
-            scrape = await download_ais_json(ais_page, fy)
+            scrape = read.value
             await _attach_evidence(job, ais_page, EVIDENCE_AIS_DOWNLOAD)
 
             s3_key: str | None = None

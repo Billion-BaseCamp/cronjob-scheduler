@@ -44,6 +44,7 @@ from app.portal.foreign_assets import (
     foreign_assets_pdf_key,
     normalize_pan,
 )
+from app.portal.page_open import DRIFT, PageAttempts, PageOpen, classify_foreign_asset
 from app.portal.store import get_client
 from app.portal.workflows.filed_return_status_job import _apply_login_outcome
 
@@ -248,31 +249,73 @@ async def run_fetch_foreign_assets_job(db, job, *, workflow: str) -> None:
                 )
                 return
             job.current_step = STEPS[2]
-            opened = await open_foreign_assets(page, pan)
-            ais_page = opened.page
-            if opened.error_code or ais_page is None:
-                await _fail_after_login(
-                    job,
-                    page,
-                    ais_page or page,
-                    EVIDENCE_OPEN_AIS,
-                    error_code=opened.error_code or "UI_DRIFT",
-                    message=opened.message or "Could not open Foreign Assets Information.",
-                    payload=_result(
-                        workflow,
-                        [],
-                        logged_out=False,
-                        born_on=profile.born_on,
-                    ),
-                    ais=ais_page,
-                )
-                return
-
-            job.current_step = STEPS[3]
+            attempts = PageAttempts(page)
+            ais_page = None
+            ais_holder: dict[str, Any] = {"page": None, "opened": None}
             saved: list[dict[str, Any]] = []
             base = dict(born_on=profile.born_on)
+
+            async def _open_assets(reopened: bool) -> Any:
+                previous = ais_holder["page"]
+                if reopened and previous is not None and previous is not page:
+                    try:
+                        await previous.close()
+                    except Exception:
+                        logger.warning(
+                            "Could not close the previous AIS tab", exc_info=True
+                        )
+                    ais_holder["page"] = None
+                if ais_holder["page"] is not None and not reopened:
+                    return ais_holder["page"]
+                opened_now = await open_foreign_assets(page, pan)
+                ais_holder["opened"] = opened_now
+                ais_holder["page"] = opened_now.page
+                return opened_now.page if not opened_now.error_code else None
+
             for year in years:
-                downloaded = await download_foreign_assets_year(ais_page, year)
+
+                async def _read_year(_reopened: bool, year: int = year) -> PageOpen:
+                    target = await _open_assets(_reopened or ais_holder["page"] is None)
+                    if target is None:
+                        return PageOpen(kind="unsettled")
+                    job.current_step = STEPS[3]
+                    found = await download_foreign_assets_year(target, year)
+                    kind = classify_foreign_asset(str(found.get("status") or ""))
+                    return PageOpen(
+                        kind=kind,
+                        empty_visible=kind == "empty",
+                        value=found,
+                    )
+
+                read = await attempts.read(_read_year)
+                ais_page = ais_holder["page"]
+                downloaded = read.value if isinstance(read.value, dict) else None
+                if read.kind == DRIFT or downloaded is None:
+                    opened_now = ais_holder["opened"]
+                    await _fail_after_login(
+                        job,
+                        page,
+                        ais_page or page,
+                        EVIDENCE_OPEN_AIS if downloaded is None else EVIDENCE_FOREIGN_ASSETS,
+                        error_code=(
+                            (downloaded or {}).get("error_code")
+                            or getattr(opened_now, "error_code", None)
+                            or "UI_DRIFT"
+                        ),
+                        message=(
+                            (downloaded or {}).get("error")
+                            or getattr(opened_now, "message", None)
+                            or "Could not open Foreign Assets Information."
+                        ),
+                        payload=_result(
+                            workflow,
+                            saved,
+                            logged_out=False,
+                            **base,
+                        ),
+                        ais=ais_page,
+                    )
+                    return
                 pdf = downloaded.pop("pdf", None)
                 if downloaded.get("status") == "downloaded":
                     downloaded = await _store_pdf(db, job, year, pdf or b"")

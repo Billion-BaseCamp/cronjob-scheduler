@@ -15,7 +15,10 @@ from app.portal.actions.login_outcomes import LoginOutcome
 from app.portal.actions.logout import run_logout
 from app.portal.actions.read_filed_return_status import (
     LIFECYCLE_SELECTOR,
+    filed_returns_show_no_cards,
+    no_filing_message,
     not_filed_outcome,
+    portal_assessment_year,
     read_itr_status,
 )
 from app.portal.actions.view_filed_returns import run_open_filed_returns
@@ -27,6 +30,7 @@ from app.portal.evidence_step import (
     primary_evidence_step,
 )
 from app.portal.filing_status import maybe_promote_e_verified
+from app.portal.page_open import DRIFT, PageAttempts, PageOpen
 from app.portal.store import get_client
 
 logger = logging.getLogger(__name__)
@@ -276,21 +280,48 @@ async def run_filed_return_status_job(
                 return
 
             job.current_step = STEPS[1]
-            opened = await run_open_filed_returns(page)
-            if not opened:
-                await _attach_evidence(job, page, EVIDENCE_FILED_RETURNS)
-                await run_logout(page)
-                _fail(
-                    job,
-                    error_code="UI_DRIFT",
-                    message=(
-                        "Could not open e-File → Income Tax Returns → "
-                        "View Filed Returns."
-                    ),
-                )
-                return
 
-            status = await read_itr_status(page, job.assessment_year)
+            async def _read_status(_reopened: bool) -> PageOpen:
+                opened = await run_open_filed_returns(page)
+                if not opened:
+                    return PageOpen(kind="unsettled")
+                status = await read_itr_status(page, job.assessment_year)
+                if status.get("page_settled") is False:
+                    return PageOpen(kind="unsettled", value=status)
+                if not_filed_outcome(status):
+                    return PageOpen(kind="empty", empty_visible=True, value=status)
+                return PageOpen(kind="data", value=status)
+
+            read = await PageAttempts(page).read(_read_status)
+            status = read.value
+            if read.kind == DRIFT:
+                seen = status if isinstance(status, dict) else {}
+                no_filings = (
+                    seen.get("details_failed") is not True
+                    and await filed_returns_show_no_cards(page)
+                )
+                if no_filings:
+                    status = {
+                        "assessment_year": portal_assessment_year(job.assessment_year),
+                        "e_verified": None,
+                        "itr_status": no_filing_message(
+                            portal_assessment_year(job.assessment_year)
+                        ),
+                    }
+                else:
+                    await _attach_evidence(job, page, EVIDENCE_FILED_RETURNS)
+                    await run_logout(page)
+                    if seen.get("details_failed") is True:
+                        message = "View Details did not open on the filed return."
+                    elif seen.get("page_settled") is False:
+                        message = "Filed-return cards did not load."
+                    else:
+                        message = (
+                            "Could not open e-File → Income Tax Returns → "
+                            "View Filed Returns."
+                        )
+                    _fail(job, error_code="UI_DRIFT", message=message)
+                    return
             lifecycle = await _lifecycle_visible(page)
             await _attach_evidence(
                 job,
