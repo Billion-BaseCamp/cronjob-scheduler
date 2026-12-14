@@ -39,6 +39,14 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _for_your_action_count(job) -> Optional[int]:
+    result = job.result if isinstance(getattr(job, "result", None), dict) else {}
+    raw = result.get("for_your_action_count")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
 def _stamp_alert(job, **fields: Any) -> None:
     result = dict(job.result) if isinstance(job.result, dict) else {}
     result.update(fields)
@@ -229,7 +237,12 @@ async def record_notice_outcome(
         logger.exception("Could not save client_notices for job %s", job.id)
 
     change = await sync_watchlist(
-        db, job, source, notices=notices, error_code=error_code
+        db,
+        job,
+        source,
+        notices=notices,
+        error_code=error_code,
+        open_count=_for_your_action_count(job),
     )
     if change:
         _stamp_alert(job, watchlist=change)

@@ -117,7 +117,7 @@ def recent_keys(monkeypatch) -> set[str]:
     async def recently_alerted(db, job):
         return keys
 
-    async def sync_watchlist(db, job, source, *, notices, error_code):
+    async def sync_watchlist(db, job, source, *, notices, error_code, open_count=None):
         return None
 
     monkeypatch.setattr(notice_snapshot, "_recently_alerted", recently_alerted)

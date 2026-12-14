@@ -104,6 +104,8 @@ class NoticeHarvest:
     notices: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     scrape_path: str | None = None
+    # Proceedings on For your Action. Set only when the full list was read.
+    open_count: int | None = None
 
 
 def parse_ui_date(text: str) -> Optional[date]:
@@ -725,6 +727,7 @@ async def _read_e_proceedings_once(page: Page | None) -> NoticeHarvest:
             ok=True,
             notices=[],
             scrape_path="dry-run",
+            open_count=0,
         )
     if page is None:
         return NoticeHarvest(
@@ -762,7 +765,9 @@ async def _read_e_proceedings_once(page: Page | None) -> NoticeHarvest:
             if expected:
                 return _incomplete(f"tab shows {expected} but no proceedings loaded")
             logger.info("No e-proceeding cards on For your Action")
-            return NoticeHarvest(source=SOURCE, ok=True, notices=[], scrape_path="ui")
+            return NoticeHarvest(
+                source=SOURCE, ok=True, notices=[], scrape_path="ui", open_count=0
+            )
 
     page_size = await _show_largest_page(page)
     expected = await _expected_proceedings(page)
@@ -806,6 +811,7 @@ async def _read_e_proceedings_once(page: Page | None) -> NoticeHarvest:
         ok=True,
         notices=enriched,
         scrape_path="ui",
+        open_count=count,
     )
 
 

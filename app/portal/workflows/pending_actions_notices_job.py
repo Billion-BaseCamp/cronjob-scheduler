@@ -315,6 +315,7 @@ async def run_pending_actions_notices_job(
                 "action_required_count": (
                     len(actionable_notices(harvest.notices)) if harvest.ok else 0
                 ),
+                "for_your_action_count": harvest.open_count if harvest.ok else None,
                 "notices": harvest.notices if harvest.ok else [],
             }
             if not harvest.ok:
