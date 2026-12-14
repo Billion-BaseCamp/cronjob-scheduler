@@ -1,7 +1,8 @@
 """READ_JURISDICTION_DETAILS: login, read My Profile → Jurisdiction Details, logout.
 
-The job stores the assessing officer on job.result. It does not change the
-client record.
+A successful read is stored on ``client_jurisdictions`` for that client.
+The job also keeps a copy on ``job.result``. A failed read leaves the
+client row as it was.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from app.portal.actions.logout import run_logout
 from app.portal.actions.read_jurisdiction_details import read_jurisdiction_details
 from app.portal.evidence import upload_screenshot
 from app.portal.evidence_step import EVIDENCE_JURISDICTION, EVIDENCE_LOGIN
+from app.portal.jurisdiction_status import remember_client_jurisdiction
 from app.portal.store import get_client
 from app.portal.workflows.filed_return_status_job import _apply_login_outcome
 
@@ -124,6 +126,13 @@ async def run_read_jurisdiction_details(db, job) -> None:
             if settings.PORTAL_AUTOMATION_DRY_RUN:
                 payload["dry_run"] = True
             _merge_result(job, payload)
+            if db is not None and not settings.PORTAL_AUTOMATION_DRY_RUN:
+                await remember_client_jurisdiction(
+                    db,
+                    client_id=job.client_id,
+                    job_id=job.id,
+                    details=details.as_result(),
+                )
         except Exception:
             logger.exception("%s crashed for job %s", WORKFLOW, job.id)
             step = job.current_step or EVIDENCE_LOGIN
