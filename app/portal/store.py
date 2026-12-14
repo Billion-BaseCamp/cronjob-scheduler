@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 # Matches ``cron`` and ``cron-silent``. Advisors' manual checks are claimed first.
 SCHEDULED_REQUESTED_BY_PATTERN = "cron%"
-# An advisor is waiting in the credentials dialog. Claim this before other manual jobs.
+# An advisor is waiting in the credentials dialog. A single password check
+# goes before other single jobs. A bulk password check waits with the batches.
 PASSWORD_CHECK_WORKFLOW = "CHECK_PORTAL_PASSWORD"
 
 
@@ -21,10 +22,16 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def claim_rank_for(workflow: str, requested_by_sub: str | None) -> int:
-    """0 password check, 1 other manual job, 2 scheduled run."""
+def claim_rank_for(
+    workflow: str,
+    requested_by_sub: str | None,
+    batch_id: object | None = None,
+) -> int:
+    """0 single password check, 1 other single job, 2 person batch, 3 scheduled run."""
     requested_by = requested_by_sub or ""
     if requested_by.startswith("cron"):
+        return 3
+    if batch_id is not None:
         return 2
     if workflow == PASSWORD_CHECK_WORKFLOW:
         return 0
@@ -35,16 +42,19 @@ def queued_claim_statement():
     """Queued jobs safe to open a portal session for, in claim order."""
     requested_by = func.coalesce(PortalAutomationJob.requested_by_sub, "")
     scheduled = requested_by.like(SCHEDULED_REQUESTED_BY_PATTERN)
+    single = PortalAutomationJob.batch_id.is_(None)
     claim_rank = case(
         (
             and_(
-                PortalAutomationJob.workflow == PASSWORD_CHECK_WORKFLOW,
                 not_(scheduled),
+                single,
+                PortalAutomationJob.workflow == PASSWORD_CHECK_WORKFLOW,
             ),
             0,
         ),
-        (scheduled, 2),
-        else_=1,
+        (and_(not_(scheduled), single), 1),
+        (not_(scheduled), 2),
+        else_=3,
     )
     running_clients = (
         select(PortalAutomationJob.client_id)
@@ -76,9 +86,10 @@ async def claim_next_queued(
 ) -> PortalAutomationJob | None:
     """Claim the next queued job that is safe to open a portal session for.
 
-    A password check goes first, because an advisor is waiting on it. Other
-    manual jobs go next. Scheduled runs go last, so a 1,200-client monthly
-    run does not hold up an advisor's check for hours.
+    A single password check goes first, because an advisor is waiting on it.
+    Other single jobs go next, including a Blue AIS or 26AS sync. A batch
+    started by a person goes after those single jobs. Scheduled runs go last,
+    so a 1,200-client monthly run does not hold up an advisor's check.
 
     Skips clients that already have a ``running`` job so two Chromes never share
     a PAN (Dual Login). Uses a transaction advisory lock per client so two
