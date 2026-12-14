@@ -15,6 +15,9 @@ from app.portal.workflows.download_26as_txt import run_download_26as_txt
 from app.portal.workflows.download_itr_json import run_download_itr_json
 from app.portal.workflows.check_outstanding_demand import run_check_outstanding_demand
 from app.portal.workflows.fetch_foreign_assets import run_fetch_foreign_assets
+from app.portal.workflows.read_jurisdiction_details import (
+    run_read_jurisdiction_details_workflow,
+)
 
 Runner = Callable[[Any, Any], Awaitable[None]]
 
@@ -29,6 +32,7 @@ REGISTRY: dict[str, Runner] = {
     "CHECK_E_PROCEEDINGS_NOTICES": run_check_e_proceedings_notices,
     "CHECK_OUTSTANDING_DEMAND": run_check_outstanding_demand,
     "FETCH_FOREIGN_ASSETS": run_fetch_foreign_assets,
+    "READ_JURISDICTION_DETAILS": run_read_jurisdiction_details_workflow,
 }
 
 
