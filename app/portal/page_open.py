@@ -201,6 +201,15 @@ async def return_to_dashboard(page: Any) -> None:
                 await page.wait_for_url(_DASHBOARD_HOME, timeout=5_000)
             except PlaywrightTimeout:
                 await page.wait_for_timeout(800)
+                if not on_dashboard_home(getattr(page, "url", "") or ""):
+                    logger.warning(
+                        "Dashboard click did not open the home page url=%s",
+                        getattr(page, "url", ""),
+                    )
+        else:
+            logger.warning(
+                "Dashboard control missing url=%s", getattr(page, "url", "")
+            )
     except PlaywrightTimeout:
         logger.warning(
             "Dashboard control not clickable url=%s", getattr(page, "url", "")
