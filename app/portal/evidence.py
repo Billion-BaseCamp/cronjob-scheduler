@@ -109,6 +109,28 @@ def _delete_object(bucket: str, key: str) -> None:
     client.delete_object(Bucket=bucket, Key=key)
 
 
+def _get_object(bucket: str, key: str) -> bytes:
+    client = boto3.client("s3", region_name=settings.S3_REGION)
+    response = client.get_object(Bucket=bucket, Key=key)
+    body = response["Body"].read()
+    return body if isinstance(body, bytes) else bytes(body)
+
+
+async def download_pdf(key: str) -> bytes:
+    """Read one stored foreign-assets PDF. Raises PdfUploadError."""
+    bucket = (settings.S3_BUCKET_NAME or "").strip()
+    if not bucket:
+        raise PdfUploadError("S3 bucket is not configured.")
+    if not key or ".." in key or not key.startswith("portal-automation/"):
+        raise PdfUploadError("The foreign-assets PDF key is not valid.")
+    try:
+        return await asyncio.to_thread(_get_object, bucket, key)
+    except PdfUploadError:
+        raise
+    except Exception as exc:
+        raise PdfUploadError("Could not read the stored foreign-assets PDF.") from exc
+
+
 async def upload_pdf(
     client_id: UUID | str,
     calendar_year: int,
