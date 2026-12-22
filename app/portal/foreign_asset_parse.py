@@ -99,10 +99,22 @@ def parse_currency(raw: Any) -> str | None:
 
 def _is_header(row: list[Any]) -> bool:
     first = _cell(row[0] if row else "")
-    second = _cell(row[1] if len(row) > 1 else "")
     if _HEADER.match(first):
         return True
-    return not first and "reporting" in second.lower()
+    if first:
+        return False
+    joined = " ".join(_cell(cell).lower() for cell in row)
+    return any(
+        token in joined
+        for token in (
+            "reporting",
+            "entity name",
+            "dividend",
+            "interest",
+            "gross proceeds",
+            "any other payments",
+        )
+    )
 
 
 def _is_inr(row: list[Any]) -> bool:
