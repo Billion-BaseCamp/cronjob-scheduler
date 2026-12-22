@@ -203,6 +203,64 @@ def test_text_fallback_when_tables_are_missing() -> None:
     assert row.currency_code == "USD"
 
 
+def test_wrapped_header_second_line_is_skipped() -> None:
+    pages = [
+        {
+            "text": (
+                "Foreign Assets Information Calendar Year 2023\n"
+                "AAAAA1234A TEST ASSESSEE\n"
+                "1) UNITED STATES\n"
+            ),
+            "tables": [
+                [
+                    [
+                        "TSN",
+                        "Financial Institution Name (Reporting",
+                        "Bank Account",
+                        "Currency in which Income /",
+                        "A",
+                        "B",
+                        "C",
+                        "D",
+                    ],
+                    [
+                        "",
+                        "Entity Name)",
+                        "Number",
+                        "Payments are reported / (Column A, B, C and D)",
+                        "Dividend",
+                        "Interest",
+                        "Gross / Proceeds",
+                        "Any Other / Payments",
+                    ],
+                    [
+                        "490230000052911",
+                        "MORGAN STANLEY CAPITAL\nMANAGEMENT LLC|E TRADE\nSECURITIES LLC",
+                        "60867640",
+                        "USD",
+                        "0.00",
+                        "5.00",
+                        "0.00",
+                        "0.00",
+                    ],
+                    ["In Indian Rupees (INR)", None, None, None, "0.00", "412.50", "0.00", "0.00"],
+                    ["Account Balance (In USD)", None, None, None, "10.00", None, None, None],
+                ]
+            ],
+        }
+    ]
+    parsed = parse_foreign_asset_tables(pages)
+    assert parsed.calendar_year == 2023
+    assert len(parsed.rows) == 1
+    row = parsed.rows[0]
+    assert row.tsn == "490230000052911"
+    assert row.institution_name == (
+        "MORGAN STANLEY CAPITAL MANAGEMENT LLC|E TRADE SECURITIES LLC"
+    )
+    assert row.interest_fc == Decimal("5.00")
+    assert row.account_balance_fc == Decimal("10.00")
+
+
 def test_empty_tables_and_text_fail() -> None:
     with pytest.raises(ForeignAssetParseError):
         parse_foreign_asset_tables([{"text": "Calendar Year 2025", "tables": []}])
