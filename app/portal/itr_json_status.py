@@ -70,6 +70,10 @@ async def remember_itr_json_year(
         filings_count=filings_count,
         counts_by_filing_type=counts_by_filing_type or {},
         fetched_at=_now(),
+        parse_status="pending" if status == "downloaded" else (
+            "no_data" if status == "no_filing" else None
+        ),
+        parsed_at=None,
     )
     if row is None:
         db.add(
