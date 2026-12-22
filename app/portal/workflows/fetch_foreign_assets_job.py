@@ -12,6 +12,8 @@ The My Profile date is recorded on the job and is not written onto the client.
 The PDF password is not stored. A year with no file is completed as no_data. A year
 missing from the dropdown is year_not_in_dropdown. An unknown dialog, a
 missing file, or an S3 failure fails the job; PDFs already stored stay in S3.
+A downloaded PDF is parsed after it is stored. Parse failure keeps the PDF
+and completes the job.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from app.portal.evidence import PdfUploadError, upload_pdf, upload_screenshot
 from app.portal.foreign_asset_status import (
     drop_replaced_keys,
     keys_to_replace,
+    parse_foreign_asset_year,
     remember_foreign_asset_year,
 )
 from app.portal.evidence_step import (
@@ -351,6 +354,17 @@ async def run_fetch_foreign_assets_job(db, job, *, workflow: str) -> None:
                         job_id=job.id,
                         s3_key=downloaded.get("s3_key"),
                     )
+                    if downloaded.get("status") == "downloaded":
+                        downloaded["parse_status"] = await parse_foreign_asset_year(
+                            db,
+                            client_id=job.client_id,
+                            calendar_year=year,
+                            pan=pan,
+                            born_on=profile.born_on,
+                            pdf_bytes=pdf if isinstance(pdf, (bytes, bytearray)) else None,
+                        )
+                    elif downloaded.get("status") == "no_data":
+                        downloaded["parse_status"] = "no_data"
                 if downloaded.get("status") == "failed":
                     await _fail_after_login(
                         job,
