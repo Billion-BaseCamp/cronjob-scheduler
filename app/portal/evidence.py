@@ -128,7 +128,7 @@ async def download_pdf(key: str) -> bytes:
     except PdfUploadError:
         raise
     except Exception as exc:
-        raise PdfUploadError("Could not read the stored foreign-assets PDF.") from exc
+        raise PdfUploadError("Could not read the stored portal file.") from exc
 
 
 async def upload_pdf(

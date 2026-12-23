@@ -36,6 +36,7 @@ from app.portal.itr_json import (
     itr_file_format,
     latest_filing,
 )
+from app.portal.itr_filed_status import parse_filed_itr_year
 from app.portal.itr_json_status import remember_itr_json_year
 from app.portal.page_open import (
     DRIFT,
@@ -360,8 +361,15 @@ async def run_download_itr_json_job(db, job, *, workflow: str) -> None:
                 if scrape.error_code is None:
                     entry["year_status"] = "downloaded"
                     await _remember(db, job, entry, status="downloaded")
+                    entry["parse_status"] = await parse_filed_itr_year(
+                        db,
+                        client_id=job.client_id,
+                        assessment_year=scrape.assessment_year,
+                        payload=scrape.payload if isinstance(scrape.payload, (bytes, bytearray)) else None,
+                    )
                 elif scrape.error_code == ITR_NOT_FILED:
                     entry["year_status"] = "no_filing"
+                    entry["parse_status"] = "no_data"
                     entry["error_message"] = scrape.error_message
                     await _remember(db, job, entry, status="no_filing")
                 else:
