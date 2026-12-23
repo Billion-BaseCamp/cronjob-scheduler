@@ -2,7 +2,7 @@
 
 The CBDT schemas in tax-engine name the tags. This parser maps those tags
 onto the itr_filed_* columns. JSON starts at AY 2021-22. XML is AY 2020-21
-and earlier. Taxc import is not used.
+and earlier. Older ITR-4 Sugam XML uses the ITR4S tag. Taxc import is not used.
 """
 
 from __future__ import annotations
@@ -176,13 +176,33 @@ def _form_root(document: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         form = itr.get(key)
         if isinstance(form, dict):
             return key, form
+    sugam = itr.get("ITR4S")
+    if isinstance(sugam, dict):
+        return "ITR4", sugam
     raise FiledItrParseError("The file is not ITR-1, ITR-2, ITR-3, or ITR-4.")
+
+
+def _income_block(form: dict[str, Any]) -> dict[str, Any]:
+    return _obj(
+        form.get("ITR1_IncomeDeductions")
+        or form.get("IncomeDeductions")
+        or form.get("ITR4_IncomeDeductions")
+        or form.get("ITR4S_IncomeDeductions")
+    )
+
+
+def _tax_block(form: dict[str, Any]) -> dict[str, Any]:
+    return _obj(
+        form.get("ITR1_TaxComputation")
+        or form.get("TaxComputation")
+        or form.get("ITR4S_TaxComputation")
+    )
 
 
 def _assessment_year(
     form: dict[str, Any], form_key: str, fallback: str | None
 ) -> str:
-    form_block = _obj(form.get(f"Form_{form_key}"))
+    form_block = _obj(form.get(f"Form_{form_key}") or form.get("Form_ITR4S"))
     raw = _text(form_block.get("AssessmentYear")) or (fallback or "")
     match = _AY.match(raw.strip())
     if not match:
@@ -213,17 +233,17 @@ def _fill_headline(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) 
     name = _obj(personal.get("AssesseeName"))
     part_b = _obj(form.get("PartB-TI") or form.get("PartB_TI"))
     tti = _obj(form.get("PartB_TTI") or form.get("PartB-TTI"))
-    income = _obj(
-        form.get("ITR1_IncomeDeductions")
-        or form.get("IncomeDeductions")
-        or form.get("ITR4_IncomeDeductions")
+    income = _income_block(form)
+    tax = _tax_block(form)
+    tax_paid = _obj(
+        _obj(tti.get("TaxPaid")).get("TaxesPaid")
+        or _obj(form.get("TaxPaid")).get("TaxesPaid")
+        or form.get("TaxPaid")
     )
-    tax = _obj(form.get("ITR1_TaxComputation") or form.get("TaxComputation"))
-    tax_paid = _obj(_obj(tti.get("TaxPaid")).get("TaxesPaid") or form.get("TaxPaid"))
     refund = _obj(tti.get("Refund") or form.get("Refund"))
     computation = _obj(tti.get("ComputationOfTaxLiability"))
     tax_on_ti = _obj(computation.get("TaxPayableOnTI"))
-    interest = _obj(computation.get("IntrstPay"))
+    interest = _obj(computation.get("IntrstPay") or tax.get("IntrstPay"))
     cap = _obj(part_b.get("CapGain"))
     os_block = _obj(part_b.get("IncFromOS"))
     aadhaar = _text(personal.get("AadhaarCardNo") or personal.get("Aadhaar"))
@@ -266,7 +286,9 @@ def _fill_headline(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) 
         ),
         "salary_income": _first_money(part_b.get("Salaries"), income.get("IncomeFromSal")),
         "hp_income": _first_money(
-            part_b.get("IncomeFromHP"), income.get("TotalIncomeChargeableUnHP")
+            part_b.get("IncomeFromHP"),
+            income.get("TotalIncomeChargeableUnHP"),
+            income.get("TotalIncomeOfHP"),
         ),
         "bp_income": _first_money(
             part_b.get("ProfBusGain"),
@@ -284,6 +306,8 @@ def _fill_headline(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) 
         "via_deductions": _first_money(
             part_b.get("DeductionsUnderScheduleVIA"),
             income.get("DeductUndChapVIA"),
+            _obj(income.get("UsrDeductUndChapVIA")).get("TotalChapVIADeductions"),
+            _obj(income.get("DeductUndChapVIA")).get("TotalChapVIADeductions"),
         ),
         "special_rate_income": _first_money(
             part_b.get("IncChargeableTaxSplRates"),
@@ -316,7 +340,10 @@ def _fill_headline(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) 
         "self_assessment_tax": _money(tax_paid.get("SelfAssessmentTax")),
         "total_taxes_paid": _money(tax_paid.get("TotalTaxesPaid")),
         "refund_due": _money(refund.get("RefundDue")),
-        "bal_tax_payable": _money(_obj(tti.get("TaxPaid")).get("BalTaxPayable")),
+        "bal_tax_payable": _first_money(
+            _obj(tti.get("TaxPaid")).get("BalTaxPayable"),
+            _obj(form.get("TaxPaid")).get("BalTaxPayable"),
+        ),
         "verification_json": _obj(form.get("Verification")) or {},
         "refund_banks_json": banks,
         "filing_flags_json": {
@@ -396,10 +423,7 @@ def _fill_salary(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) ->
             row["tds_on_salary"] = _money(_obj(match).get("TotalTDSSal"))
     if parsed.salary:
         return
-    income = _obj(
-        form.get("ITR1_IncomeDeductions")
-        or form.get("IncomeDeductions")
-    )
+    income = _income_block(form)
     if not income or _first_money(income.get("GrossSalary"), income.get("IncomeFromSal")) is None:
         if form_key in {"ITR1", "ITR4"}:
             for item in tds_rows:
@@ -445,8 +469,8 @@ def _fill_salary(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) ->
 def _fill_hp(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) -> None:
     schedule = _obj(form.get("ScheduleHP"))
     rows = _as_list(schedule.get("PropertyDetails"))
+    income = _income_block(form)
     if not rows and form_key in {"ITR1", "ITR4"}:
-        income = _obj(form.get("ITR1_IncomeDeductions") or form.get("IncomeDeductions"))
         rows = _as_list(income.get("PropertyDetails"))
     for item in rows:
         row = _obj(item)
@@ -481,6 +505,40 @@ def _fill_hp(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) -> Non
                 "co_owners_json": [_obj(item) for item in _as_list(row.get("CoOwners"))],
             }
         )
+    if parsed.hp or form_key not in {"ITR1", "ITR4"}:
+        return
+    hp_income = _first_money(
+        income.get("TotalIncomeChargeableUnHP"), income.get("TotalIncomeOfHP")
+    )
+    rent = _money(income.get("GrossRentReceived"))
+    if not any(
+        value not in (None, Decimal(0))
+        for value in (hp_income, rent, _money(income.get("InterestPayable")))
+    ):
+        return
+    parsed.hp.append(
+        {
+            "hp_sno": 1,
+            "if_let_out": _clip(_text(income.get("TypeOfHP")), 5),
+            "addr_detail": None,
+            "city": None,
+            "state_code": None,
+            "pin_code": None,
+            "zip_code": None,
+            "assessee_share_pct": None,
+            "co_owned_flag": None,
+            "annual_letable_value": _first_money(
+                income.get("AnnualValue"), income.get("GrossRentReceived")
+            ),
+            "rent_received": rent,
+            "municipal_taxes": _money(income.get("TaxPaidlocalAuth")),
+            "standard_deduction": _money(income.get("AnnualValue30Percent")),
+            "interest_housing_loan": _money(income.get("InterestPayable")),
+            "income_of_hp": hp_income,
+            "tenants_json": [],
+            "co_owners_json": [],
+        }
+    )
 
 
 def _fill_os(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) -> None:
@@ -530,7 +588,7 @@ def _fill_os(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) -> Non
         )
     if parsed.os_interest or parsed.os_dividends or parsed.os_other:
         return
-    income = _obj(form.get("ITR1_IncomeDeductions") or form.get("IncomeDeductions"))
+    income = _income_block(form)
     others = _obj(income.get("OthersInc"))
     for item in _as_list(others.get("OthersIncDtlsOthSrc")):
         row = _obj(item)
@@ -576,13 +634,14 @@ def _fill_cg(parsed: ParsedFiledItr, form: dict[str, Any]) -> None:
 
 
 def _fill_bp(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) -> None:
-    schedule = _obj(form.get("ScheduleBP"))
-    income = _obj(form.get("IncomeDeductions") or form.get("ITR4_IncomeDeductions"))
+    schedule = _obj(form.get("ScheduleBP") or form.get("ScheduleBPForITR4S"))
+    income = _income_block(form)
     ad = _obj(schedule.get("PersumptiveInc44AD") or income.get("PersumptiveInc44AD"))
     ada = _obj(schedule.get("PersumptiveInc44ADA") or income.get("PersumptiveInc44ADA"))
     ae = _obj(schedule.get("PersumptiveInc44AE") or income.get("PersumptiveInc44AE"))
     normal = _first_money(
         schedule.get("IncChrgUnHdProftGain"),
+        ae.get("IncChargeableUnderBus"),
         _obj(form.get("PartB-TI")).get("ProfBusGain"),
     )
     ad_inc = _first_money(
@@ -591,7 +650,11 @@ def _fill_bp(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) -> Non
         income.get("IncomeFromBusinessProf"),
     )
     ada_inc = _first_money(ada.get("TotPersumptiveInc44ADA"), ada.get("Income44ADA"))
-    ae_inc = _first_money(ae.get("TotPersumptiveInc44AE"), ae.get("Income44AE"))
+    ae_inc = _first_money(
+        ae.get("TotPersumptiveInc44AE"),
+        ae.get("TotPersumInc44AE"),
+        ae.get("Income44AE"),
+    )
     if not any(value is not None for value in (normal, ad_inc, ada_inc, ae_inc)) and form_key not in {
         "ITR3",
         "ITR4",
@@ -809,69 +872,84 @@ def _fill_tax_credits(parsed: ParsedFiledItr, form: dict[str, Any], form_key: st
     for item in _as_list(tds1.get("TDSonSalary") or tds1.get("TDSonSalaries")):
         row = _obj(item)
         det = _obj(row.get("EmployerOrDeductorOrCollectDetl"))
-        parsed.tds.append(
-            {
-                "deduction_kind": "salary",
-                "tan": _clip(_text(det.get("TAN")), 10),
-                "deductor_name": _clip(_text(det.get("EmployerOrDeductorOrCollecterName")), 125),
-                "section_code": "192",
-                "income_charged": _money(row.get("IncChrgSal")),
-                "tax_deducted": _money(row.get("TotalTDSSal")),
-            }
-        )
+        credit = {
+            "deduction_kind": "salary",
+            "tan": _clip(_text(det.get("TAN") or row.get("TANOfDeductor")), 10),
+            "deductor_name": _clip(_text(det.get("EmployerOrDeductorOrCollecterName")), 125),
+            "section_code": "192",
+            "income_charged": _money(row.get("IncChrgSal")),
+            "tax_deducted": _first_money(row.get("TotalTDSSal"), row.get("TDSClaimed"), row.get("TDSDeducted")),
+        }
+        if _keep_credit(credit):
+            parsed.tds.append(credit)
     tds2 = _obj(form.get("ScheduleTDS2") or form.get("TDSonOthThanSals"))
-    for item in _as_list(tds2.get("TDSOthThanSalaryDtls") or tds2.get("TDSonOthThanSal")):
+    for item in _as_list(
+        tds2.get("TDSOthThanSalaryDtls")
+        or tds2.get("TDSonOthThanSal")
+        or tds2.get("TDSonOthThanSalDtls")
+    ):
         row = _obj(item)
         det = _obj(row.get("EmployerOrDeductorOrCollectDetl"))
-        parsed.tds.append(
-            {
-                "deduction_kind": "non_salary",
-                "tan": _clip(_text(det.get("TAN")), 10),
-                "deductor_name": _clip(_text(det.get("EmployerOrDeductorOrCollecterName")), 125),
-                "section_code": _clip(_text(row.get("TDSSection") or row.get("Section")), 20),
-                "income_charged": _first_money(row.get("AmtForTaxDeduct"), row.get("GrossAmount")),
-                "tax_deducted": _first_money(row.get("TotalTDSOnAmtPaid"), row.get("ClaimOutOfTotTDSOnAmtPaid")),
-            }
-        )
+        credit = {
+            "deduction_kind": "non_salary",
+            "tan": _clip(_text(det.get("TAN") or row.get("TANOfDeductor") or row.get("TAN")), 10),
+            "deductor_name": _clip(
+                _text(det.get("EmployerOrDeductorOrCollecterName") or row.get("DeductorName")),
+                125,
+            ),
+            "section_code": _clip(
+                _text(row.get("TDSSection") or row.get("Section") or row.get("HeadOfIncome")),
+                20,
+            ),
+            "income_charged": _first_money(row.get("AmtForTaxDeduct"), row.get("GrossAmount")),
+            "tax_deducted": _first_money(
+                row.get("TotalTDSOnAmtPaid"),
+                row.get("ClaimOutOfTotTDSOnAmtPaid"),
+                row.get("TDSClaimed"),
+                row.get("TDSDeducted"),
+            ),
+        }
+        if _keep_credit(credit):
+            parsed.tds.append(credit)
     tds3 = _obj(form.get("ScheduleTDS3") or form.get("ScheduleTDS3Dtls"))
     for item in _as_list(tds3.get("TDS3Details") or tds3.get("ScheduleTDS3Dtls")):
         row = _obj(item)
-        parsed.tds.append(
-            {
-                "deduction_kind": "property",
-                "tan": _clip(_text(row.get("PANofTenant") or row.get("TAN")), 10),
-                "deductor_name": _clip(_text(row.get("NameOfTenant")), 125),
-                "section_code": "194IA",
-                "income_charged": _first_money(row.get("GrossAmount"), row.get("HeadOfIncome")),
-                "tax_deducted": _first_money(row.get("TDSDeducted"), row.get("TaxDeducted")),
-            }
-        )
+        credit = {
+            "deduction_kind": "property",
+            "tan": _clip(_text(row.get("PANofTenant") or row.get("TAN")), 10),
+            "deductor_name": _clip(_text(row.get("NameOfTenant")), 125),
+            "section_code": "194IA",
+            "income_charged": _first_money(row.get("GrossAmount"), row.get("HeadOfIncome")),
+            "tax_deducted": _first_money(row.get("TDSDeducted"), row.get("TaxDeducted")),
+        }
+        if _keep_credit(credit):
+            parsed.tds.append(credit)
     tcs = _obj(form.get("ScheduleTCS"))
     for item in _as_list(tcs.get("TCS") or tcs.get("ScheduleTCSDtls")):
         row = _obj(item)
         det = _obj(row.get("EmployerOrDeductorOrCollectDetl"))
-        parsed.tds.append(
-            {
-                "deduction_kind": "tcs",
-                "tan": _clip(_text(det.get("TAN") or row.get("TAN")), 10),
-                "deductor_name": _clip(_text(det.get("EmployerOrDeductorOrCollecterName")), 125),
-                "section_code": _clip(_text(row.get("TCSSection")), 20),
-                "income_charged": _first_money(row.get("AmtTaxCollected"), row.get("TotalTCS")),
-                "tax_deducted": _first_money(row.get("TotalTCS"), row.get("AmtTCSClaimed")),
-            }
-        )
+        credit = {
+            "deduction_kind": "tcs",
+            "tan": _clip(_text(det.get("TAN") or row.get("TAN")), 10),
+            "deductor_name": _clip(_text(det.get("EmployerOrDeductorOrCollecterName")), 125),
+            "section_code": _clip(_text(row.get("TCSSection")), 20),
+            "income_charged": _first_money(row.get("AmtTaxCollected"), row.get("TotalTCS")),
+            "tax_deducted": _first_money(row.get("TotalTCS"), row.get("AmtTCSClaimed")),
+        }
+        if _keep_credit(credit):
+            parsed.tds.append(credit)
     schedule_it = _obj(form.get("ScheduleIT") or form.get("TaxPayments"))
     for item in _as_list(schedule_it.get("TaxPayment") or schedule_it.get("TaxPayments")):
         row = _obj(item)
-        parsed.advance_tax.append(
-            {
-                "bsr_code": _clip(_text(row.get("BSRCode")), 7),
-                "deposit_date": _date(row.get("DateDep")),
-                "challan_serial": _clip(_text(row.get("SrlNoOfChaln")), 10),
-                "amount": _money(row.get("Amt")),
-                "payment_kind": "challan",
-            }
-        )
+        challan = {
+            "bsr_code": _clip(_text(row.get("BSRCode")), 7),
+            "deposit_date": _date(row.get("DateDep")),
+            "challan_serial": _clip(_text(row.get("SrlNoOfChaln")), 10),
+            "amount": _money(row.get("Amt")),
+            "payment_kind": "challan",
+        }
+        if challan["bsr_code"] or challan["challan_serial"] or challan["amount"] not in (None, Decimal(0)):
+            parsed.advance_tax.append(challan)
 
 
 def _fill_deductions(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str) -> None:
@@ -879,9 +957,12 @@ def _fill_deductions(parsed: ParsedFiledItr, form: dict[str, Any], form_key: str
     claimed = _obj(via.get("UsrDeductUndChapVIA"))
     eligible = _obj(via.get("DeductUndChapVIA"))
     if not claimed and not eligible:
-        income = _obj(form.get("ITR1_IncomeDeductions") or form.get("IncomeDeductions"))
-        eligible = _obj(income.get("DeductUndChapVIA") or income)
-        claimed = eligible
+        income = _income_block(form)
+        claimed = _obj(income.get("UsrDeductUndChapVIA"))
+        eligible = _obj(income.get("DeductUndChapVIA"))
+        if not claimed and not eligible:
+            eligible = _obj(income)
+            claimed = eligible
     keys = sorted({key for key in list(claimed) + list(eligible) if str(key).startswith("Section") or str(key).startswith("AnyOth")})
     for key in keys:
         claimed_amt = _money(claimed.get(key) if not isinstance(claimed.get(key), dict) else None)
@@ -1130,6 +1211,12 @@ def _fill_si_esop_spi(parsed: ParsedFiledItr, form: dict[str, Any]) -> None:
                 "head_income_included": _clip(_text(row.get("HeadIncIncluded") or row.get("HeadOfIncome")), 32),
             }
         )
+
+
+def _keep_credit(row: dict[str, Any]) -> bool:
+    income = row.get("income_charged")
+    tax = row.get("tax_deducted")
+    return bool(row.get("tan")) or income not in (None, Decimal(0)) or tax not in (None, Decimal(0))
 
 
 def _obj(value: Any) -> dict[str, Any]:

@@ -400,8 +400,151 @@ def test_itr4_json_maps_business_income() -> None:
     _assert_keys(parsed)
 
 
+def _itr4s_xml() -> bytes:
+    return b"""<?xml version="1.0"?>
+    <ITR>
+      <ITR4S>
+        <Form_ITR4S>
+          <FormName>ITR-4</FormName>
+          <AssessmentYear>2019</AssessmentYear>
+        </Form_ITR4S>
+        <PersonalInfo>
+          <AssesseeName>
+            <FirstName>TEST</FirstName>
+            <SurNameOrOrgName>HUF</SurNameOrOrgName>
+          </AssesseeName>
+          <PAN>AAAAA1234A</PAN>
+          <DOB>1980-01-01</DOB>
+          <Status>H</Status>
+        </PersonalInfo>
+        <FilingStatus><ReturnFileSec>11</ReturnFileSec></FilingStatus>
+        <ITR4S_IncomeDeductions>
+          <IncomeFromBusinessProf>120000</IncomeFromBusinessProf>
+          <GrossSalary>0</GrossSalary>
+          <IncomeFromSal>0</IncomeFromSal>
+          <TotalIncomeOfHP>0</TotalIncomeOfHP>
+          <IncomeOthSrc>5000</IncomeOthSrc>
+          <OthersInc>
+            <OthersIncDtlsOthSrc>
+              <OthSrcNatureDesc>IFD</OthSrcNatureDesc>
+              <OthSrcOthAmount>5000</OthSrcOthAmount>
+            </OthersIncDtlsOthSrc>
+          </OthersInc>
+          <GrossTotIncome>125000</GrossTotIncome>
+          <UsrDeductUndChapVIA>
+            <Section80C>15000</Section80C>
+            <Section80TTA>5000</Section80TTA>
+            <TotalChapVIADeductions>20000</TotalChapVIADeductions>
+          </UsrDeductUndChapVIA>
+          <DeductUndChapVIA>
+            <Section80C>15000</Section80C>
+            <Section80TTA>0</Section80TTA>
+            <TotalChapVIADeductions>15000</TotalChapVIADeductions>
+          </DeductUndChapVIA>
+          <TotalIncome>105000</TotalIncome>
+        </ITR4S_IncomeDeductions>
+        <ITR4S_TaxComputation>
+          <Rebate87A>0</Rebate87A>
+          <EducationCess>200</EducationCess>
+          <GrossTaxLiability>5200</GrossTaxLiability>
+          <NetTaxLiability>5200</NetTaxLiability>
+          <IntrstPay>
+            <IntrstPayUs234A>0</IntrstPayUs234A>
+            <IntrstPayUs234B>0</IntrstPayUs234B>
+            <IntrstPayUs234C>0</IntrstPayUs234C>
+            <LateFilingFee234F>0</LateFilingFee234F>
+          </IntrstPay>
+        </ITR4S_TaxComputation>
+        <TaxPaid>
+          <TaxesPaid>
+            <AdvanceTax>0</AdvanceTax>
+            <TDS>8000</TDS>
+            <TCS>0</TCS>
+            <SelfAssessmentTax>0</SelfAssessmentTax>
+            <TotalTaxesPaid>8000</TotalTaxesPaid>
+          </TaxesPaid>
+          <BalTaxPayable>0</BalTaxPayable>
+        </TaxPaid>
+        <Refund><RefundDue>2800</RefundDue></Refund>
+        <ScheduleBPForITR4S>
+          <PersumptiveInc44AD>
+            <TotPersumptiveInc44AD>120000</TotPersumptiveInc44AD>
+          </PersumptiveInc44AD>
+          <PersumptiveInc44AE>
+            <TotPersumInc44AE>0</TotPersumInc44AE>
+            <IncChargeableUnderBus>120000</IncChargeableUnderBus>
+          </PersumptiveInc44AE>
+        </ScheduleBPForITR4S>
+        <ScheduleIT><TaxPayment><BSRCode></BSRCode></TaxPayment></ScheduleIT>
+        <ScheduleTCS>
+          <TCS>
+            <EmployerOrDeductorOrCollectDetl><TAN></TAN></EmployerOrDeductorOrCollectDetl>
+          </TCS>
+        </ScheduleTCS>
+        <TDSonSalaries>
+          <TDSonSalary>
+            <EmployerOrDeductorOrCollectDetl><TAN></TAN></EmployerOrDeductorOrCollectDetl>
+          </TDSonSalary>
+        </TDSonSalaries>
+        <TDSonOthThanSals>
+          <TDSonOthThanSalDtls>
+            <TANOfDeductor>PNEA12345B</TANOfDeductor>
+            <TDSDeducted>8000</TDSDeducted>
+            <TDSClaimed>8000</TDSClaimed>
+            <GrossAmount>120000</GrossAmount>
+            <HeadOfIncome>BP</HeadOfIncome>
+          </TDSonOthThanSalDtls>
+        </TDSonOthThanSals>
+        <ScheduleTDS3Dtls>
+          <TDS3Details>
+            <PANofTenant></PANofTenant>
+            <TDSCreditCarriedFwd>0</TDSCreditCarriedFwd>
+          </TDS3Details>
+        </ScheduleTDS3Dtls>
+      </ITR4S>
+    </ITR>
+    """
+
+
+def test_itr4s_xml_maps_sugam_blocks() -> None:
+    parsed = parse_filed_itr_bytes(_itr4s_xml(), assessment_year="2019-20", file_format="xml")
+    assert parsed.itr_type == "ITR4"
+    assert parsed.assessment_year == "2019-20"
+    assert parsed.file_format == "xml"
+    assert parsed.pan == "AAAAA1234A"
+    assert parsed.headline["status"] == "H"
+    assert parsed.total_income == Decimal("105000")
+    assert parsed.headline["bp_income"] == Decimal("120000")
+    assert parsed.headline["os_income"] == Decimal("5000")
+    assert parsed.headline["via_deductions"] == Decimal("20000")
+    assert parsed.headline["tds_total"] == Decimal("8000")
+    assert parsed.headline["net_tax_liability"] == Decimal("5200")
+    assert parsed.refund_due == Decimal("2800")
+    assert parsed.bp is not None
+    assert parsed.bp["income_44ad"] == Decimal("120000")
+    assert parsed.os_other[0]["amount"] == Decimal("5000")
+    assert len(parsed.tds) == 1
+    assert parsed.tds[0]["tan"] == "PNEA12345B"
+    assert parsed.tds[0]["tax_deducted"] == Decimal("8000")
+    assert parsed.tds[0]["income_charged"] == Decimal("120000")
+    assert parsed.advance_tax == []
+    claimed = {row["section_code"]: row["amount_claimed"] for row in parsed.deductions}
+    assert claimed["80C"] == Decimal("15000")
+    assert claimed["80TTA"] == Decimal("5000")
+    _assert_keys(parsed)
+
+
+def test_itr5_file_is_rejected() -> None:
+    raw = b'{"ITR": {"ITR5": {"Form_ITR5": {"AssessmentYear": "2026"}}}}'
+    with pytest.raises(FiledItrParseError, match="ITR-1, ITR-2, ITR-3, or ITR-4"):
+        parse_filed_itr_bytes(raw, assessment_year="2026-27")
+
+
 def test_existing_fixtures_use_only_model_columns() -> None:
     _assert_keys(parse_filed_itr_bytes(_itr2_json(), assessment_year="2026-27"))
     _assert_keys(
         parse_filed_itr_bytes(_itr2_xml(), assessment_year="2020-21", file_format="xml")
+    )
+    _assert_keys(
+        parse_filed_itr_bytes(_itr4s_xml(), assessment_year="2019-20", file_format="xml")
     )
