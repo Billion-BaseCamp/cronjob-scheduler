@@ -264,9 +264,10 @@ async def parse_filed_itr_year(
             assessment_year=assessment_year,
             file_format=itr_file_format(assessment_year),
         )
-        await _store_parsed(
-            db, client_id=client_id, year=row, raw=raw, parsed=parsed
-        )
+        async with db.begin_nested():
+            await _store_parsed(
+                db, client_id=client_id, year=row, raw=raw, parsed=parsed
+            )
         row.parse_status = PARSE_READY
         row.parsed_at = _now()
         await db.flush()
