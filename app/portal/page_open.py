@@ -96,6 +96,17 @@ def classify_itr_download(error_code: str | None) -> str:
     return FATAL
 
 
+def classify_form67_download(status: str, error_code: str | None) -> str:
+    """A stored PDF is data. No filing for the year is empty. A stuck list retries."""
+    if status == "downloaded":
+        return DATA
+    if status == "no_filing":
+        return EMPTY
+    if error_code == "UI_DRIFT":
+        return UNSETTLED
+    return FATAL
+
+
 def classify_form67(opened: str, status: dict[str, Any] | None) -> str:
     """``not_filed`` and a loaded list with no Form 67 are empty. A stuck page is not."""
     if opened == "not_filed":

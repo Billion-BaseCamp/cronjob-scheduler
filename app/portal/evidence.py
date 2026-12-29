@@ -15,6 +15,7 @@ import boto3
 from app.core.config import settings
 from app.portal.ais_json import ais_json_s3_key
 from app.portal.foreign_assets import foreign_assets_pdf_key
+from app.portal.form67_pdf import form67_pdf_s3_key
 from app.portal.itr_json import itr_file_s3_key, itr_json_s3_key
 
 logger = logging.getLogger(__name__)
@@ -52,6 +53,14 @@ class AisJsonUploadError(Exception):
 
 class Form168TxtUploadError(Exception):
     """The Form 168 / ATS .txt did not land in S3. The job must fail."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+class Form67PdfUploadError(Exception):
+    """The Form 67 PDF did not land in S3. The job must fail."""
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -260,6 +269,34 @@ async def upload_ais_json(
             f"Could not store the F.Y. {financial_year} AIS JSON."
         ) from exc
     logger.info("Uploaded AIS JSON s3://%s/%s", bucket, key)
+    return key
+
+
+async def upload_form67_pdf(
+    client_id: UUID | str,
+    assessment_year: str,
+    pdf: bytes,
+) -> str:
+    """Store one Form 67 PDF. A later download for the same client and year overwrites it."""
+    bucket = (settings.S3_BUCKET_NAME or "").strip()
+    key = form67_pdf_s3_key(client_id, assessment_year)
+    if not bucket:
+        raise Form67PdfUploadError("S3 bucket is not configured.")
+    try:
+        await asyncio.to_thread(_put_object, bucket, key, pdf, "application/pdf")
+    except Exception as exc:
+        code = ""
+        response = getattr(exc, "response", None)
+        if isinstance(response, dict):
+            code = (response.get("Error") or {}).get("Code") or ""
+        if code == "AccessDenied":
+            raise Form67PdfUploadError(
+                "S3 denied PutObject for the Form 67 PDF."
+            ) from exc
+        raise Form67PdfUploadError(
+            f"Could not store the A.Y. {assessment_year} Form 67 PDF."
+        ) from exc
+    logger.info("Uploaded Form 67 PDF s3://%s/%s", bucket, key)
     return key
 
 
