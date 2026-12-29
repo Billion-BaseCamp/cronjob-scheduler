@@ -35,6 +35,7 @@ class _ClientNotice(_Base):
     notices: Mapped[list] = mapped_column(JSONB)
     notice_count: Mapped[int] = mapped_column(Integer)
     action_required_count: Mapped[int] = mapped_column(Integer)
+    emailed_once_dins: Mapped[list] = mapped_column(JSONB)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     job_id: Mapped[object] = mapped_column(SQLUUID(as_uuid=True))
     last_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
@@ -89,6 +90,8 @@ def test_success_upsert_guards_with_conflict_where() -> None:
     sql = _sql(db.stmt)
     assert "ON CONFLICT ON CONSTRAINT uq_client_notices_client_source" in sql
     assert "WHERE client_notices.fetched_at IS NULL OR client_notices.fetched_at <" in sql
+    conflict = sql.split("ON CONFLICT", 1)[1]
+    assert "emailed_once_dins" not in conflict
 
 
 def test_failure_upsert_always_updates_the_attempt() -> None:
@@ -108,6 +111,8 @@ def test_failure_upsert_always_updates_the_attempt() -> None:
     sql = _sql(db.stmt)
     assert "ON CONFLICT ON CONSTRAINT uq_client_notices_client_source" in sql
     assert "WHERE" not in sql
+    conflict = sql.split("ON CONFLICT", 1)[1]
+    assert "emailed_once_dins" not in conflict
 
 
 @pytest.fixture
@@ -131,7 +136,24 @@ def bodies() -> list[str]:
 
 
 @pytest.fixture
-def sent(monkeypatch, recent_keys, bodies) -> list[str]:
+def emailed_once(monkeypatch) -> dict:
+    store = {"dins": set(), "loads": 0, "saved": []}
+
+    async def load(db, client_id, source):
+        store["loads"] += 1
+        return set(store["dins"])
+
+    async def remember(db, client_id, source, dins):
+        store["saved"].extend(str(din) for din in dins)
+        store["dins"].update(str(din) for din in dins)
+
+    monkeypatch.setattr(notice_snapshot, "_load_emailed_once_dins", load)
+    monkeypatch.setattr(notice_snapshot, "_remember_emailed_once_dins", remember)
+    return store
+
+
+@pytest.fixture
+def sent(monkeypatch, recent_keys, bodies, emailed_once) -> list[str]:
     subjects: list[str] = []
 
     async def advisor_email(db, client):
@@ -170,7 +192,7 @@ _PENDING = [
 ]
 
 
-def test_pending_notices_send_the_action_required_email(sent) -> None:
+def test_pending_notices_send_the_action_required_email(sent, emailed_once) -> None:
     job = _job("completed")
     asyncio.run(
         notice_snapshot.record_notice_outcome(
@@ -180,6 +202,7 @@ def test_pending_notices_send_the_action_required_email(sent) -> None:
     assert len(sent) == 1
     assert sent[0].startswith("Action required: Rahul Sharma")
     assert "alert_emailed_at" in job.result
+    assert emailed_once["loads"] == 0
 
 
 @pytest.mark.parametrize(
@@ -290,6 +313,77 @@ def test_scheduled_outstanding_demand_waits_for_the_rm_report(sent) -> None:
     )
     assert sent == []
     assert "alert_emailed_at" not in job.result
+
+
+def _once_notice(section: str, din: str, ay: str = "2026-27") -> dict:
+    return {
+        "source": "e_proceedings",
+        "notice_section": section,
+        "assessment_year": ay,
+        "has_submit_response": True,
+        "response_due_date": "2026-10-20",
+        "din": din,
+    }
+
+
+def test_first_139_9_email_saves_the_din(sent, emailed_once, bodies) -> None:
+    notices = [_once_notice("139(9)", "111"), _once_notice("142(1)", "222")]
+    asyncio.run(
+        notice_snapshot.record_notice_outcome(
+            _Capture(), _job("completed"), _CLIENT, "e_proceedings", notices=notices
+        )
+    )
+    assert len(sent) == 1
+    assert emailed_once["loads"] == 1
+    assert emailed_once["saved"] == ["111"]
+    assert "111" in bodies[0]
+    assert "222" in bodies[0]
+
+
+def test_second_check_emails_other_notices_without_the_139_9(sent, emailed_once, bodies) -> None:
+    emailed_once["dins"].add("111")
+    notices = [_once_notice("139(9)", "111"), _once_notice("142(1)", "222")]
+    job = _job("completed")
+    asyncio.run(
+        notice_snapshot.record_notice_outcome(
+            _Capture(), job, _CLIENT, "e_proceedings", notices=notices
+        )
+    )
+    assert len(sent) == 1
+    assert "111" not in bodies[0]
+    assert "222" in bodies[0]
+    assert job.result["alert_keys"] == ["222"]
+
+
+def test_only_an_already_emailed_139_9_sends_no_email(sent, emailed_once) -> None:
+    emailed_once["dins"].add("111")
+    job = _job("completed")
+    asyncio.run(
+        notice_snapshot.record_notice_outcome(
+            _Capture(), job, _CLIENT, "e_proceedings", notices=[_once_notice("139(9)", "111")]
+        )
+    )
+    assert sent == []
+    assert job.result["alert_error"] == "once-only notices already emailed"
+
+
+def test_failed_send_does_not_save_once_only_dins(monkeypatch, recent_keys, emailed_once) -> None:
+    async def advisor_email(db, client):
+        return "advisor@example.com", "Priya"
+
+    async def send(to_email, subject, text, html):
+        return False
+
+    monkeypatch.setattr(notice_snapshot, "_advisor_email", advisor_email)
+    monkeypatch.setattr(notice_snapshot, "_send", send)
+    job = _job("completed")
+    asyncio.run(
+        notice_snapshot.record_notice_outcome(
+            _Capture(), job, _CLIENT, "e_proceedings", notices=[_once_notice("139(9)", "111")]
+        )
+    )
+    assert emailed_once["saved"] == []
+    assert job.result["alert_error"] == "email not sent"
 
 
 def test_hand_run_outstanding_demand_is_still_emailed_per_client(sent) -> None:

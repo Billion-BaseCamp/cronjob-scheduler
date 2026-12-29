@@ -11,7 +11,9 @@ from app.portal.notice_alerts import (
     actionable_notices,
     alert_keys,
     already_alerted,
+    drop_already_emailed_once,
     emails_allowed,
+    is_email_once_section,
     is_scheduled,
     mask_pan,
     notice_needs_action,
@@ -121,6 +123,19 @@ def test_139_9_counts_only_for_current_or_past_assessment_year() -> None:
     responded = row("2026-27")
     responded["has_submit_response"] = False
     assert notice_needs_action(responded, today=today) is False
+
+
+def test_email_once_section_is_139_9_only() -> None:
+    assert is_email_once_section("139(9)") is True
+    assert is_email_once_section("142(1)") is False
+    kept = drop_already_emailed_once(
+        [
+            {"notice_section": "139(9)", "din": "111"},
+            {"notice_section": "142(1)", "din": "222"},
+        ],
+        ["111"],
+    )
+    assert [row["din"] for row in kept] == ["222"]
 
 
 def test_139_9_year_follows_the_april_assessment_year() -> None:

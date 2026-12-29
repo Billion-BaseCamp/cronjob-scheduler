@@ -7,25 +7,30 @@ Email goes out when the job completed and found notices needing action,
 whoever started it, except ``cron-silent`` runs and a scheduled outstanding-
 demand check. That monthly run emails each RM after the batch finishes.
 A per-client mail is skipped when every pending notice was already emailed
-for this client in the last ``ALERT_REPEAT_HOURS``. Login problems are not
-emailed: an empty ``clients.it_portal_pass`` already marks the client as
-needing a password. A send failure never fails the job.
+for this client in the last ``ALERT_REPEAT_HOURS``. Section 139(9) is emailed
+once: its DIN is kept on the client_notices row, and a later check leaves
+that DIN out of the mail. That lookup runs only when this harvest actually
+has a 139(9). Login problems are not emailed: an empty ``clients.it_portal_pass``
+already marks the client as needing a password. A send failure never fails the job.
 """
 
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from sqlalchemy.dialects.postgresql import insert
 
 from app.portal.notice_alerts import (
     ALERT_REPEAT_HOURS,
     actionable_notices,
+    alert_key,
     alert_keys,
     already_alerted,
     client_display_name,
+    drop_already_emailed_once,
+    email_once_notices,
     emails_allowed,
     is_scheduled,
     render_action_required_email,
@@ -81,6 +86,81 @@ async def _advisor_email(db, client) -> tuple[Optional[str], Optional[str]]:
     if row is None:
         return None, None
     return (row.email or "").strip() or None, (row.first_name or "").strip() or None
+
+
+def _client_notice_model():
+    from nucleus.models.portal_automation.client_notice import ClientNotice
+
+    return ClientNotice
+
+
+def _has_emailed_once_column(model) -> bool:
+    return hasattr(model, "emailed_once_dins")
+
+
+async def _load_emailed_once_dins(db, client_id, source: str) -> set[str]:
+    """DINs already emailed once for this client. One row, not past jobs."""
+    from sqlalchemy import select
+
+    try:
+        model = _client_notice_model()
+    except ImportError:
+        logger.error("client_notices model is not in the installed nucleus; once-only DINs unread")
+        return set()
+    if not _has_emailed_once_column(model):
+        logger.error("client_notices.emailed_once_dins is missing; once-only DINs unread")
+        return set()
+    stmt = select(model.emailed_once_dins).where(
+        model.client_id == client_id,
+        model.source == source,
+    )
+    async with db.begin_nested():
+        raw = (await db.execute(stmt)).scalar_one_or_none()
+    if not isinstance(raw, list):
+        return set()
+    return {str(item).strip() for item in raw if str(item).strip()}
+
+
+async def _remember_emailed_once_dins(db, client_id, source: str, dins: Iterable[str]) -> None:
+    """Append newly emailed once-only DINs. Harvest upserts leave this list alone."""
+    from sqlalchemy import select, update
+
+    wanted = [str(din).strip() for din in dins if str(din).strip()]
+    if not wanted:
+        return
+    try:
+        model = _client_notice_model()
+    except ImportError:
+        logger.error("client_notices model is not in the installed nucleus; once-only DINs not saved")
+        return
+    if not _has_emailed_once_column(model):
+        logger.error("client_notices.emailed_once_dins is missing; once-only DINs not saved")
+        return
+    try:
+        async with db.begin_nested():
+            current = (
+                await db.execute(
+                    select(model.emailed_once_dins).where(
+                        model.client_id == client_id,
+                        model.source == source,
+                    )
+                )
+            ).scalar_one_or_none()
+            merged = []
+            seen: set[str] = set()
+            for item in list(current or []) + wanted:
+                key = str(item).strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                merged.append(key)
+            await db.execute(
+                update(model)
+                .where(model.client_id == client_id, model.source == source)
+                .values(emailed_once_dins=merged)
+            )
+    except Exception:
+        logger.exception("Could not save emailed-once DINs for client %s", client_id)
 
 
 async def _recently_alerted(db, job) -> set[str]:
@@ -258,7 +338,21 @@ async def record_notice_outcome(
     if not pending:
         return
 
-    keys = alert_keys(pending)
+    mail_notices = list(pending)
+    once_pending = email_once_notices(pending)
+    if once_pending:
+        try:
+            emailed_once = await _load_emailed_once_dins(db, job.client_id, source)
+        except Exception:
+            logger.exception("Once-only DIN lookup failed for job %s; sending anyway", job.id)
+            emailed_once = set()
+        mail_notices = drop_already_emailed_once(pending, emailed_once)
+        if not mail_notices:
+            logger.info("Notice email skipped (once-only DINs already emailed) job=%s", job.id)
+            _stamp_alert(job, alert_error="once-only notices already emailed")
+            return
+
+    keys = alert_keys(mail_notices)
     try:
         recent = await _recently_alerted(db, job)
     except Exception:
@@ -284,7 +378,7 @@ async def record_notice_outcome(
         client_name=client_display_name(client),
         pan=getattr(client, "pan_number", None),
         source=source,
-        notices=pending,
+        notices=mail_notices,
         advisor_first_name=first_name,
         checked_at=_now(),
         scheduled=is_scheduled(requested_by),
@@ -293,6 +387,12 @@ async def record_notice_outcome(
     if sent:
         _stamp_alert(
             job, alert_emailed_at=_now().isoformat(), alert_error=None, alert_keys=keys
+        )
+        await _remember_emailed_once_dins(
+            db,
+            job.client_id,
+            source,
+            [alert_key(notice) for notice in email_once_notices(mail_notices)],
         )
         logger.info("Notice email sent job=%s to=%s", job.id, email)
     else:
