@@ -13,6 +13,7 @@ from app.portal.page_open import (
     classify_ais,
     classify_foreign_asset,
     classify_form67,
+    classify_form67_download,
     classify_itr_download,
     classify_notice_harvest,
     classify_tax_statement,
@@ -76,6 +77,9 @@ def test_form67_empty_screen_is_not_a_stuck_page() -> None:
     assert classify_form67("opened", {"form67_filed": True}) == DATA
     assert classify_form67("opened", {"filter_failed": True}) == UNSETTLED
     assert classify_form67("opened", {"activity_verdict": "mismatch"}) == UNSETTLED
+    assert classify_form67_download("downloaded", None) == DATA
+    assert classify_form67_download("no_filing", "FORM67_NOT_FILED") == EMPTY
+    assert classify_form67_download("failed", "UI_DRIFT") == UNSETTLED
 
 
 def test_ais_no_data_is_empty_and_captcha_is_not_retried() -> None:
