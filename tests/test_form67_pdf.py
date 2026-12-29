@@ -359,3 +359,81 @@ def test_download_form67_job_stores_each_year(monkeypatch) -> None:
     assert job.result["status"] == "downloaded"
     assert job.result["years"][0]["form67_pdf_s3_key"].endswith("/2026-27/form67.pdf")
     assert job.result["years"][1]["year_status"] == "no_filing"
+
+
+def test_download_form67_job_marks_later_years_skipped_on_drift(monkeypatch) -> None:
+    from app.portal.actions.download_form67 import Form67PdfScrape
+    from app.portal.actions.login_outcomes import LoginOutcome
+    from app.portal.page_open import PageOpen
+    from app.portal.workflows import download_form67_job as job_mod
+
+    client_id = uuid4()
+    client = SimpleNamespace(id=client_id)
+    job = SimpleNamespace(
+        id=uuid4(),
+        client_id=client_id,
+        assessment_year="2026-27",
+        result={"assessment_years": ["2026-27", "2025-26"]},
+        current_step=None,
+        status="running",
+        error_code=None,
+        error_message=None,
+        worker_id="worker",
+        completed_at=None,
+    )
+
+    class _Attempts:
+        def __init__(self, page) -> None:
+            self.page = page
+            self.opened = False
+
+        async def read(self, fn):
+            if not self.opened:
+                self.opened = True
+                return PageOpen(kind="data", value="opened")
+            return PageOpen(
+                kind="drift",
+                value=Form67PdfScrape(
+                    assessment_year="2026-27",
+                    status="failed",
+                    error_code="UI_DRIFT",
+                    error_message="Could not open Form 67.",
+                ),
+            )
+
+    fake_page = SimpleNamespace(
+        screenshot=AsyncMock(return_value=b"png"),
+        url="https://eportal.example/",
+    )
+
+    class _FakePlaywright:
+        async def start(self):
+            return self
+
+        async def stop(self):
+            return None
+
+    class _FakeBrowser:
+        async def close(self):
+            return None
+
+    async def _launch(_pw):
+        return _FakeBrowser(), fake_page
+
+    monkeypatch.setattr(job_mod.settings, "PORTAL_AUTOMATION_DRY_RUN", False)
+    monkeypatch.setattr(
+        job_mod, "run_login", AsyncMock(return_value=LoginOutcome.SUCCESS)
+    )
+    monkeypatch.setattr(job_mod, "run_logout", AsyncMock(return_value=True))
+    monkeypatch.setattr(job_mod, "get_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(job_mod, "PageAttempts", _Attempts)
+    monkeypatch.setattr(job_mod, "upload_screenshot", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        "playwright.async_api.async_playwright",
+        lambda: _FakePlaywright(),
+    )
+    monkeypatch.setattr("app.portal.browser.launch_portal_page", _launch)
+
+    asyncio.run(job_mod.run_download_form67_job(None, job, workflow="DOWNLOAD_FORM67"))
+    assert job.status == "failed"
+    assert [row["year_status"] for row in job.result["years"]] == ["failed", "skipped"]
