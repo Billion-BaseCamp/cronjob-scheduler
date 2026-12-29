@@ -17,12 +17,15 @@ from typing import Any, Iterable, Mapping, Optional
 from zoneinfo import ZoneInfo
 
 from app.portal.notice_diagnosis import format_inr, notice_needs_action
+from app.portal.notice_sections import normalize_section
 
 CRON_REQUESTED_BY = "cron"
 # Scheduled jobs started by hand with --no-email. Queued like cron, never emailed.
 CRON_SILENT_REQUESTED_BY = "cron-silent"
 IST = ZoneInfo("Asia/Kolkata")
 ALERT_REPEAT_HOURS = 24
+# Sections whose DIN is emailed once. Later checks leave that DIN out of the mail.
+EMAIL_ONCE_SECTIONS = ("139(9)",)
 
 # Failures caused by the client's portal login, not by the run. A monthly run
 # leaves them out of its success ratio.
@@ -76,6 +79,34 @@ _DUE_SOON_STYLE = "color:#b45309;font-weight:bold;"
 
 def actionable_notices(notices: list[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
     return [notice for notice in notices or [] if notice_needs_action(notice)]
+
+
+def is_email_once_section(section: Any) -> bool:
+    key = normalize_section(None if section is None else str(section))
+    if not key:
+        return False
+    for prefix in EMAIL_ONCE_SECTIONS:
+        token = normalize_section(prefix)
+        if key == token or key.startswith(f"{token}("):
+            return True
+    return False
+
+
+def email_once_notices(notices: Iterable[Mapping[str, Any]] | None) -> list[Mapping[str, Any]]:
+    return [notice for notice in notices or [] if is_email_once_section(notice.get("notice_section"))]
+
+
+def drop_already_emailed_once(
+    notices: Iterable[Mapping[str, Any]] | None, emailed: Iterable[str] | None
+) -> list[Mapping[str, Any]]:
+    """Drop once-only notices whose DIN is already on the client's emailed list."""
+    seen = {str(key) for key in emailed or []}
+    kept: list[Mapping[str, Any]] = []
+    for notice in notices or []:
+        if is_email_once_section(notice.get("notice_section")) and alert_key(notice) in seen:
+            continue
+        kept.append(notice)
+    return kept
 
 
 def is_scheduled(requested_by: Optional[str]) -> bool:
