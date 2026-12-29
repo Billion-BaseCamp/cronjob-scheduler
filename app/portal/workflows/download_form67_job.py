@@ -415,6 +415,22 @@ async def run_download_form67_job(db, job, *, workflow: str) -> None:
                     if scrape.error_code == "UI_DRIFT":
                         break
 
+                seen = {
+                    str(item.get("assessment_year") or "")
+                    for item in entries
+                }
+                for year in years:
+                    if year in seen:
+                        continue
+                    entries.append(
+                        _year_result(
+                            workflow,
+                            assessment_year=year,
+                            status="skipped",
+                            logged_out=False,
+                        )
+                    )
+
             await _attach_evidence(job, page, EVIDENCE_FILED_FORMS)
             job.current_step = STEPS[3]
             logged_out = await run_logout(page)
